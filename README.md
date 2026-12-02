@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/laravel-image-rust.svg?style=flat-square)](https://crates.io/crates/laravel-image-rust)
 [![docs.rs](https://img.shields.io/docsrs/laravel-image-rust?style=flat-square)](https://docs.rs/laravel-image-rust)
 
-Fast image resizing, cropping and encoding for [Laravel for Rust](https://laravel.com/rust), with a signed URL route that resizes images from a disk and caches the result. The codecs are pure Rust.
+Laravel Image for Rust resizes, crops and encodes images in a [Laravel for Rust](https://laravel.com/rust) app, with a signed URL route that resizes images from a disk and caches the result. The codecs are pure Rust.
 
 ## Installation
 
