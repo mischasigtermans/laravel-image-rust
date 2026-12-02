@@ -1,0 +1,45 @@
+[package]
+name = "laravel-image-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Fast image resizing, cropping and encoding, with a signed image URL route, for Laravel for Rust"
+authors = ["Mischa Sigtermans"]
+license = "MIT"
+repository = "https://github.com/mischasigtermans/laravel-image-rust"
+documentation = "https://docs.rs/laravel-image-rust"
+readme = "README.md"
+keywords = ["image", "resize", "thumbnail", "laravel", "webp"]
+categories = ["multimedia::images", "web-programming"]
+include = ["/src/", "/tests/", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+
+[lib]
+name = "laravel_image"
+
+[features]
+# Lossy WebP through libwebp, compiled from source. Needs a C compiler.
+webp-lossy = ["dep:webp"]
+
+[dependencies]
+fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
+hmac = "0.13"
+image = { version = "0.25.10", default-features = false, features = ["rayon", "jpeg", "png", "gif", "webp", "avif", "bmp"] }
+laravel = { package = "laravel-rust", version = "0.1.4", default-features = false }
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+webp = { version = "0.3", default-features = false, optional = true }
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+tokio = { version = "1", features = ["macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Keep the provider's boot in the framework's async trait syntax.
+unused_async_trait_impl = "allow"

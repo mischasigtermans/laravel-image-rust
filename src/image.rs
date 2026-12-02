@@ -1,0 +1,740 @@
+//! [`Image`], its operations, and the formats it encodes to.
+
+use std::fmt;
+use std::io::Cursor;
+use std::path::Path;
+use std::str::FromStr;
+
+use fast_image_resize::{ResizeOptions, Resizer};
+use image::codecs::avif::AvifEncoder;
+use image::codecs::gif::GifEncoder;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::error::ImageError;
+use image::metadata::Orientation;
+use image::{
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage,
+    imageops,
+};
+
+use crate::Error;
+
+/// The most pixels an image may have before it's decoded, when the application's
+/// [`ImageConfig`](crate::ImageConfig) doesn't say: 40 million, a 7,750 by 5,160 photo.
+pub const DEFAULT_MAX_PIXELS: u64 = 40_000_000;
+
+/// AVIF encoder speed from 1, slowest and smallest, to 10. 8 keeps a large image well within a
+/// request's time.
+const AVIF_SPEED: u8 = 8;
+
+/// A format an [`Image`] encodes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Format {
+    /// JPEG, lossy. Transparent pixels get a white background.
+    Jpeg,
+    /// PNG, lossless.
+    Png,
+    /// WebP. Lossless, unless the `webp-lossy` feature is on.
+    Webp,
+    /// AVIF, lossy. The smallest files, and the slowest to encode.
+    Avif,
+    /// GIF, with 256 colours and the first frame only.
+    Gif,
+}
+
+impl Format {
+    /// The media type, such as `image/webp`.
+    #[must_use]
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+            Self::Webp => "image/webp",
+            Self::Avif => "image/avif",
+            Self::Gif => "image/gif",
+        }
+    }
+
+    /// The file extension, and the name the `fm` URL parameter takes: `jpg`, `png`, `webp`,
+    /// `avif` or `gif`.
+    #[must_use]
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::Webp => "webp",
+            Self::Avif => "avif",
+            Self::Gif => "gif",
+        }
+    }
+
+    /// Whether the quality changes the output. PNG and GIF are lossless, and WebP is too
+    /// without the `webp-lossy` feature.
+    #[must_use]
+    pub fn is_lossy(self) -> bool {
+        match self {
+            Self::Jpeg | Self::Avif => true,
+            Self::Webp => cfg!(feature = "webp-lossy"),
+            Self::Png | Self::Gif => false,
+        }
+    }
+
+    /// The format a file's extension names, such as `Jpeg` for `photo.JPEG`.
+    #[must_use]
+    pub fn from_path(path: &str) -> Option<Self> {
+        Path::new(path).extension()?.to_str()?.parse().ok()
+    }
+
+    fn from_image_format(format: ImageFormat) -> Option<Self> {
+        match format {
+            ImageFormat::Jpeg => Some(Self::Jpeg),
+            ImageFormat::Png => Some(Self::Png),
+            ImageFormat::WebP => Some(Self::Webp),
+            ImageFormat::Avif => Some(Self::Avif),
+            ImageFormat::Gif => Some(Self::Gif),
+            _ => None,
+        }
+    }
+}
+
+impl FromStr for Format {
+    type Err = Error;
+
+    /// Reads `jpg`, `jpeg`, `png`, `webp`, `avif` or `gif`, in either case.
+    fn from_str(name: &str) -> Result<Self, Error> {
+        match name.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => Ok(Self::Jpeg),
+            "png" => Ok(Self::Png),
+            "webp" => Ok(Self::Webp),
+            "avif" => Ok(Self::Avif),
+            "gif" => Ok(Self::Gif),
+            _ => Err(Error::UnsupportedFormat(name.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.extension())
+    }
+}
+
+/// Where [`Image::place`] puts an image on another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Position {
+    /// The top left corner.
+    TopLeft,
+    /// The middle of the top edge.
+    Top,
+    /// The top right corner.
+    TopRight,
+    /// The middle of the left edge.
+    Left,
+    /// The center.
+    #[default]
+    Center,
+    /// The middle of the right edge.
+    Right,
+    /// The bottom left corner.
+    BottomLeft,
+    /// The middle of the bottom edge.
+    Bottom,
+    /// The bottom right corner.
+    BottomRight,
+}
+
+/// An image in memory, ready to resize, crop, adjust and encode.
+///
+/// Every operation takes the image and returns it, so they chain:
+///
+/// ```
+/// use laravel_image::Image;
+///
+/// let thumbnail = Image::create(1200, 800).cover(300, 300).greyscale().to_webp(80)?;
+/// # Ok::<(), laravel_image::Error>(())
+/// ```
+///
+/// [`read`](Self::read) turns the image upright from its EXIF orientation, and keeps its colour
+/// profile. Encoding writes no EXIF, so the output carries no camera details or location.
+#[derive(Clone)]
+pub struct Image {
+    pixels: DynamicImage,
+    icc_profile: Option<Vec<u8>>,
+    source_format: Option<Format>,
+}
+
+impl Image {
+    /// Reads a JPEG, PNG, GIF, WebP or BMP image from its bytes.
+    ///
+    /// The image is refused before it's decoded when its header claims more pixels than the
+    /// application's `IMAGE_MAX_PIXELS`, or [`DEFAULT_MAX_PIXELS`] outside an application. A GIF
+    /// keeps its first frame.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the bytes aren't an image in a format it reads, or the image is too large.
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        Self::read_with_limit(bytes, crate::max_pixels())
+    }
+
+    /// Like [`read`](Self::read), with a limit of `max_pixels` pixels.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the bytes aren't an image in a format it reads, or the image has more than
+    /// `max_pixels` pixels.
+    pub fn read_with_limit(bytes: &[u8], max_pixels: u64) -> Result<Self, Error> {
+        let mut reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|error| Error::Decode(error.to_string()))?;
+        let format = reader
+            .format()
+            .ok_or_else(|| Error::UnsupportedFormat("unknown".to_owned()))?;
+
+        // A backstop for decoders whose header doesn't tell the whole story.
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(max_pixels.saturating_mul(8).max(512 * 1024 * 1024));
+        reader.limits(limits);
+
+        let mut decoder = reader.into_decoder().map_err(decode_error)?;
+
+        // The header holds the size, so a small file that claims to be huge stops here.
+        let (width, height) = decoder.dimensions();
+        if u64::from(width) * u64::from(height) > max_pixels {
+            return Err(Error::TooLarge {
+                width,
+                height,
+                max_pixels,
+            });
+        }
+
+        let icc_profile = decoder
+            .icc_profile()
+            .ok()
+            .flatten()
+            .filter(|profile| is_rgb_profile(profile));
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut pixels = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+        pixels.apply_orientation(orientation);
+
+        Ok(Self {
+            pixels: normalize(pixels),
+            icc_profile,
+            source_format: Format::from_image_format(format),
+        })
+    }
+
+    /// Reads an image from a file, as [`read`](Self::read) does.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file can't be read, isn't an image in a format it reads, or is too large.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let bytes = std::fs::read(path).map_err(|error| Error::Decode(error.to_string()))?;
+
+        Self::read(&bytes)
+    }
+
+    /// A new, fully transparent image.
+    #[must_use]
+    pub fn create(width: u32, height: u32) -> Self {
+        Self {
+            pixels: DynamicImage::ImageRgba8(RgbaImage::new(width.max(1), height.max(1))),
+            icc_profile: None,
+            source_format: None,
+        }
+    }
+
+    /// The width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.pixels.width()
+    }
+
+    /// The height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.pixels.height()
+    }
+
+    /// Whether the image has an alpha channel.
+    #[must_use]
+    pub fn has_alpha(&self) -> bool {
+        self.pixels.has_alpha()
+    }
+
+    /// The format the image was read from, when it's one it also encodes to.
+    #[must_use]
+    pub fn source_format(&self) -> Option<Format> {
+        self.source_format
+    }
+
+    /// Resizes to exactly `width` by `height`, stretching the image if the aspect ratio differs.
+    /// A side that's `None` keeps its size.
+    #[must_use]
+    pub fn resize(self, width: impl Into<Option<u32>>, height: impl Into<Option<u32>>) -> Self {
+        let size = (
+            width.into().unwrap_or(self.width()).max(1),
+            height.into().unwrap_or(self.height()).max(1),
+        );
+
+        self.resample(size, &ResizeOptions::new())
+    }
+
+    /// Resizes to fit inside `width` by `height`, keeping the aspect ratio. A side that's `None`
+    /// follows the other. Small images get larger.
+    #[must_use]
+    pub fn scale(self, width: impl Into<Option<u32>>, height: impl Into<Option<u32>>) -> Self {
+        let size = scaled_size(self.size(), width.into(), height.into(), true);
+
+        self.resample(size, &ResizeOptions::new())
+    }
+
+    /// Like [`scale`](Self::scale), but never makes the image larger.
+    #[must_use]
+    pub fn scale_down(self, width: impl Into<Option<u32>>, height: impl Into<Option<u32>>) -> Self {
+        let size = scaled_size(self.size(), width.into(), height.into(), false);
+
+        self.resample(size, &ResizeOptions::new())
+    }
+
+    /// Resizes and crops to fill exactly `width` by `height`, keeping the aspect ratio and the
+    /// center of the image.
+    #[must_use]
+    pub fn cover(self, width: u32, height: u32) -> Self {
+        self.resample(
+            (width.max(1), height.max(1)),
+            &ResizeOptions::new().fit_into_destination(Some((0.5, 0.5))),
+        )
+    }
+
+    /// Resizes to fit inside `width` by `height`, keeping the aspect ratio, and pads the rest
+    /// with transparent pixels to make it exactly that size. JPEG fills the padding with white.
+    #[must_use]
+    pub fn contain(self, width: u32, height: u32) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        let size = scaled_size(self.size(), Some(width), Some(height), true);
+        let scaled = self.resample(size, &ResizeOptions::new());
+
+        if size == (width, height) {
+            return scaled;
+        }
+
+        let mut canvas = RgbaImage::new(width, height);
+        let (x, y) = Position::Center.offset((width, height), size);
+        imageops::replace(&mut canvas, &scaled.pixels.to_rgba8(), x, y);
+
+        Self {
+            pixels: DynamicImage::ImageRgba8(canvas),
+            ..scaled
+        }
+    }
+
+    /// Cuts out `width` by `height` pixels, starting `x` pixels from the left and `y` from the
+    /// top. The cut stops at the image's edges.
+    #[must_use]
+    pub fn crop(mut self, width: u32, height: u32, x: u32, y: u32) -> Self {
+        let x = x.min(self.width() - 1);
+        let y = y.min(self.height() - 1);
+        let width = width.clamp(1, self.width() - x);
+        let height = height.clamp(1, self.height() - y);
+
+        self.pixels = self.pixels.crop_imm(x, y, width, height);
+        self
+    }
+
+    /// Rotates clockwise by `degrees`, which may be negative. The angle rounds to the nearest
+    /// quarter turn: 90, 180 or 270 degrees.
+    #[must_use]
+    pub fn rotate(mut self, degrees: i32) -> Self {
+        self.pixels = match (degrees.rem_euclid(360) + 45) / 90 % 4 {
+            1 => self.pixels.rotate90(),
+            2 => self.pixels.rotate180(),
+            3 => self.pixels.rotate270(),
+            _ => self.pixels,
+        };
+        self
+    }
+
+    /// Mirrors left to right.
+    #[must_use]
+    pub fn flip_horizontal(mut self) -> Self {
+        self.pixels = self.pixels.fliph();
+        self
+    }
+
+    /// Mirrors top to bottom.
+    #[must_use]
+    pub fn flip_vertical(mut self) -> Self {
+        self.pixels = self.pixels.flipv();
+        self
+    }
+
+    /// Blurs with a Gaussian of `sigma` pixels. Transparent edges stay clean.
+    #[must_use]
+    pub fn blur(mut self, sigma: f32) -> Self {
+        if sigma <= 0.0 {
+            return self;
+        }
+
+        self.pixels = match self.pixels {
+            DynamicImage::ImageRgba8(mut pixels) => {
+                // Blur premultiplied colour, so transparent pixels don't bleed their hidden colour.
+                premultiply(&mut pixels);
+                let DynamicImage::ImageRgba8(mut blurred) = DynamicImage::ImageRgba8(pixels).fast_blur(sigma) else {
+                    unreachable!("a blur keeps the pixel type");
+                };
+                unpremultiply(&mut blurred);
+                DynamicImage::ImageRgba8(blurred)
+            }
+            pixels => pixels.fast_blur(sigma),
+        };
+        self
+    }
+
+    /// Sharpens with an unsharp mask of `sigma` pixels.
+    #[must_use]
+    pub fn sharpen(mut self, sigma: f32) -> Self {
+        if sigma > 0.0 {
+            self.pixels = self.pixels.unsharpen(sigma, 1);
+        }
+        self
+    }
+
+    /// Turns the image grey, keeping its transparency.
+    #[must_use]
+    pub fn greyscale(mut self) -> Self {
+        self.pixels = normalize(self.pixels.grayscale());
+        self
+    }
+
+    /// Lightens by `level`, or darkens when it's negative, from -255 to 255.
+    #[must_use]
+    pub fn brightness(mut self, level: i32) -> Self {
+        self.pixels = self.pixels.brighten(level.clamp(-255, 255));
+        self
+    }
+
+    /// Raises the contrast by `level` percent, or lowers it when negative.
+    #[must_use]
+    pub fn contrast(mut self, level: f32) -> Self {
+        self.pixels = self.pixels.adjust_contrast(level);
+        self
+    }
+
+    /// Draws `element` on top, such as a watermark, at `position`. The offsets move it in from
+    /// the edge it's anchored to, and `opacity` runs from 0 to 100.
+    #[must_use]
+    pub fn place(mut self, element: &Image, position: Position, offset_x: i64, offset_y: i64, opacity: u8) -> Self {
+        let mut top = element.pixels.to_rgba8();
+        let opacity = u16::from(opacity.min(100));
+        if opacity < 100 {
+            for pixel in top.pixels_mut() {
+                pixel[3] = u8::try_from(u16::from(pixel[3]) * opacity / 100).unwrap_or(u8::MAX);
+            }
+        }
+
+        let (x, y) = position.offset(self.size(), (top.width(), top.height()));
+        let (x, y) = position.inward(x, y, offset_x, offset_y);
+
+        let mut bottom = self.pixels.to_rgba8();
+        imageops::overlay(&mut bottom, &top, x, y);
+        self.pixels = if self.pixels.has_alpha() {
+            DynamicImage::ImageRgba8(bottom)
+        } else {
+            DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(bottom).to_rgb8())
+        };
+        self
+    }
+
+    /// Encodes to `format`, at `quality` from 1 to 100 for lossy formats. The colour profile is
+    /// kept in JPEG, PNG and lossless WebP.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the encoder does.
+    pub fn encode(&self, format: Format, quality: u8) -> Result<Vec<u8>, Error> {
+        let quality = quality.clamp(1, 100);
+        let (width, height) = self.size();
+        let mut bytes = Vec::new();
+        let pixels = Pixels::of(&self.pixels, format == Format::Jpeg);
+
+        match format {
+            Format::Jpeg => {
+                let mut encoder = JpegEncoder::new_with_quality(&mut bytes, quality);
+                self.embed_profile(&mut encoder);
+                encoder.write_image(pixels.data(), width, height, pixels.color())
+            }
+            Format::Png => {
+                let mut encoder =
+                    PngEncoder::new_with_quality(&mut bytes, CompressionType::Default, FilterType::Adaptive);
+                self.embed_profile(&mut encoder);
+                encoder.write_image(pixels.data(), width, height, pixels.color())
+            }
+            Format::Webp => return encode_webp(self, &pixels, quality),
+            Format::Avif => AvifEncoder::new_with_speed_quality(&mut bytes, AVIF_SPEED, quality).write_image(
+                pixels.data(),
+                width,
+                height,
+                pixels.color(),
+            ),
+            Format::Gif => {
+                GifEncoder::new_with_speed(&mut bytes, 10).write_image(pixels.data(), width, height, pixels.color())
+            }
+        }
+        .map_err(|error| Error::Encode(error.to_string()))?;
+
+        Ok(bytes)
+    }
+
+    /// Encodes to JPEG at `quality`, from 1 to 100.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the encoder does.
+    pub fn to_jpeg(&self, quality: u8) -> Result<Vec<u8>, Error> {
+        self.encode(Format::Jpeg, quality)
+    }
+
+    /// Encodes to PNG.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the encoder does.
+    pub fn to_png(&self) -> Result<Vec<u8>, Error> {
+        self.encode(Format::Png, 100)
+    }
+
+    /// Encodes to WebP at `quality`, from 1 to 100. Without the `webp-lossy` feature, WebP is
+    /// lossless and the quality changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the encoder does.
+    pub fn to_webp(&self, quality: u8) -> Result<Vec<u8>, Error> {
+        self.encode(Format::Webp, quality)
+    }
+
+    /// Encodes to AVIF at `quality`, from 1 to 100.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the encoder does.
+    pub fn to_avif(&self, quality: u8) -> Result<Vec<u8>, Error> {
+        self.encode(Format::Avif, quality)
+    }
+
+    /// Encodes to GIF.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the encoder does.
+    pub fn to_gif(&self) -> Result<Vec<u8>, Error> {
+        self.encode(Format::Gif, 100)
+    }
+
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.width(), self.height())
+    }
+
+    fn resample(mut self, size: (u32, u32), options: &ResizeOptions) -> Self {
+        if size == self.size() {
+            return self;
+        }
+
+        let mut resized = DynamicImage::new(size.0, size.1, self.pixels.color());
+        Resizer::new()
+            .resize(&self.pixels, &mut resized, options)
+            .expect("both images hold 8-bit RGB or RGBA pixels");
+        self.pixels = resized;
+        self
+    }
+
+    fn embed_profile(&self, encoder: &mut impl ImageEncoder) {
+        if let Some(profile) = &self.icc_profile {
+            // An encoder that can't hold a profile writes the image without it.
+            let _ = encoder.set_icc_profile(profile.clone());
+        }
+    }
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .field("has_alpha", &self.has_alpha())
+            .field("source_format", &self.source_format)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Position {
+    /// Where an `inner` image goes inside `outer` at this position, before offsets.
+    fn offset(self, outer: (u32, u32), inner: (u32, u32)) -> (i64, i64) {
+        let free_x = i64::from(outer.0) - i64::from(inner.0);
+        let free_y = i64::from(outer.1) - i64::from(inner.1);
+        let x = match self {
+            Self::TopLeft | Self::Left | Self::BottomLeft => 0,
+            Self::Top | Self::Center | Self::Bottom => free_x / 2,
+            Self::TopRight | Self::Right | Self::BottomRight => free_x,
+        };
+        let y = match self {
+            Self::TopLeft | Self::Top | Self::TopRight => 0,
+            Self::Left | Self::Center | Self::Right => free_y / 2,
+            Self::BottomLeft | Self::Bottom | Self::BottomRight => free_y,
+        };
+
+        (x, y)
+    }
+
+    /// Moves a position in from the edges it's anchored to.
+    fn inward(self, x: i64, y: i64, offset_x: i64, offset_y: i64) -> (i64, i64) {
+        let x = match self {
+            Self::TopRight | Self::Right | Self::BottomRight => x - offset_x,
+            _ => x + offset_x,
+        };
+        let y = match self {
+            Self::BottomLeft | Self::Bottom | Self::BottomRight => y - offset_y,
+            _ => y + offset_y,
+        };
+
+        (x, y)
+    }
+}
+
+/// The size an image of `source` size takes when it's scaled to fit inside `width` by `height`.
+/// Each side is at least 1 pixel.
+pub(crate) fn scaled_size(source: (u32, u32), width: Option<u32>, height: Option<u32>, upscale: bool) -> (u32, u32) {
+    let (source_width, source_height) = (f64::from(source.0), f64::from(source.1));
+    let ratio = match (width, height) {
+        (Some(width), Some(height)) => (f64::from(width) / source_width).min(f64::from(height) / source_height),
+        (Some(width), None) => f64::from(width) / source_width,
+        (None, Some(height)) => f64::from(height) / source_height,
+        (None, None) => 1.0,
+    };
+    let ratio = if upscale { ratio } else { ratio.min(1.0) };
+
+    (side(source_width * ratio), side(source_height * ratio))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn side(length: f64) -> u32 {
+    length.round().clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+/// Keeps 8-bit RGB or RGBA pixels only, which every operation and encoder takes.
+fn normalize(pixels: DynamicImage) -> DynamicImage {
+    match pixels {
+        DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => pixels,
+        pixels if pixels.has_alpha() => DynamicImage::ImageRgba8(pixels.to_rgba8()),
+        pixels => DynamicImage::ImageRgb8(pixels.to_rgb8()),
+    }
+}
+
+/// Whether an ICC profile describes RGB colour. A grey or CMYK profile would be wrong on the RGB
+/// pixels this crate writes.
+fn is_rgb_profile(profile: &[u8]) -> bool {
+    profile.get(16..20) == Some(b"RGB ")
+}
+
+fn decode_error(error: ImageError) -> Error {
+    match error {
+        ImageError::Unsupported(error) => Error::UnsupportedFormat(error.to_string()),
+        error => Error::Decode(error.to_string()),
+    }
+}
+
+fn premultiply(pixels: &mut RgbaImage) {
+    for pixel in pixels.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = u8::try_from((u16::from(*channel) * alpha + 127) / 255).unwrap_or(u8::MAX);
+        }
+    }
+}
+
+fn unpremultiply(pixels: &mut RgbaImage) {
+    for pixel in pixels.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        if alpha == 0 {
+            continue;
+        }
+        for channel in &mut pixel.0[..3] {
+            *channel = u8::try_from((u16::from(*channel) * 255 + alpha / 2) / alpha).unwrap_or(u8::MAX);
+        }
+    }
+}
+
+/// The pixels an encoder gets: RGB when nothing is transparent, RGBA otherwise.
+enum Pixels {
+    Rgb(RgbImage),
+    Rgba(RgbaImage),
+}
+
+impl Pixels {
+    /// `flatten` puts transparent pixels on white, for formats without transparency.
+    fn of(image: &DynamicImage, flatten: bool) -> Self {
+        let DynamicImage::ImageRgba8(rgba) = image else {
+            return Self::Rgb(image.to_rgb8());
+        };
+
+        if rgba.pixels().all(|pixel| pixel[3] == u8::MAX) {
+            return Self::Rgb(image.to_rgb8());
+        }
+        if !flatten {
+            return Self::Rgba(rgba.clone());
+        }
+
+        let mut rgb = RgbImage::new(rgba.width(), rgba.height());
+        for (target, source) in rgb.pixels_mut().zip(rgba.pixels()) {
+            let alpha = u16::from(source[3]);
+            for channel in 0..3 {
+                let blended = (u16::from(source[channel]) * alpha + 255 * (255 - alpha) + 127) / 255;
+                target[channel] = u8::try_from(blended).unwrap_or(u8::MAX);
+            }
+        }
+
+        Self::Rgb(rgb)
+    }
+
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Rgb(pixels) => pixels.as_raw(),
+            Self::Rgba(pixels) => pixels.as_raw(),
+        }
+    }
+
+    fn color(&self) -> ExtendedColorType {
+        match self {
+            Self::Rgb(_) => ExtendedColorType::Rgb8,
+            Self::Rgba(_) => ExtendedColorType::Rgba8,
+        }
+    }
+}
+
+#[cfg(not(feature = "webp-lossy"))]
+fn encode_webp(image: &Image, pixels: &Pixels, _quality: u8) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut bytes);
+    image.embed_profile(&mut encoder);
+    encoder
+        .write_image(pixels.data(), image.width(), image.height(), pixels.color())
+        .map_err(|error| Error::Encode(error.to_string()))?;
+
+    Ok(bytes)
+}
+
+#[cfg(feature = "webp-lossy")]
+fn encode_webp(image: &Image, pixels: &Pixels, quality: u8) -> Result<Vec<u8>, Error> {
+    let encoder = match pixels {
+        Pixels::Rgb(_) => webp::Encoder::from_rgb(pixels.data(), image.width(), image.height()),
+        Pixels::Rgba(_) => webp::Encoder::from_rgba(pixels.data(), image.width(), image.height()),
+    };
+
+    encoder
+        .encode_simple(false, f32::from(quality))
+        .map(|memory| memory.to_vec())
+        .map_err(|error| Error::Encode(format!("{error:?}")))
+}

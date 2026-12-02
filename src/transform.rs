@@ -1,0 +1,298 @@
+//! [`Transform`], the URL parameters of the image route, and their signature.
+
+use std::fmt::{self, Write as _};
+use std::str::FromStr;
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+
+use crate::image::{Format, Image, scaled_size};
+use crate::{Error, ImageConfig};
+
+/// How [`Transform`] fits an image to its width and height: the `fit` URL parameter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Fit {
+    /// `resize`: exactly the width and height, stretched. See [`Image::resize`].
+    Resize,
+    /// `scale`: inside the width and height, keeping the aspect ratio. See [`Image::scale`].
+    Scale,
+    /// `scale-down`, the default: like `scale`, but never larger. See [`Image::scale_down`].
+    #[default]
+    ScaleDown,
+    /// `cover`: fills the width and height, cropping the rest. See [`Image::cover`].
+    Cover,
+    /// `contain`: inside the width and height, padded to fill them. See [`Image::contain`].
+    Contain,
+}
+
+impl Fit {
+    /// The name the `fit` URL parameter takes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resize => "resize",
+            Self::Scale => "scale",
+            Self::ScaleDown => "scale-down",
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+        }
+    }
+}
+
+impl FromStr for Fit {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        match name {
+            "resize" => Ok(Self::Resize),
+            "scale" => Ok(Self::Scale),
+            "scale-down" => Ok(Self::ScaleDown),
+            "cover" => Ok(Self::Cover),
+            "contain" => Ok(Self::Contain),
+            _ => Err(Error::InvalidParameter(format!(
+                "fit must be resize, scale, scale-down, cover or contain, not `{name}`"
+            ))),
+        }
+    }
+}
+
+/// What the image route does to an image: its size, fit, format and quality.
+///
+/// ```
+/// use laravel_image::{Fit, Format, Image, Transform};
+///
+/// let transform = Transform::new().width(400).height(300).fit(Fit::Cover).format(Format::Webp);
+/// let image = transform.apply(Image::create(1200, 800));
+///
+/// assert_eq!((image.width(), image.height()), (400, 300));
+/// assert_eq!(transform.query(), "w=400&h=300&fit=cover&fm=webp");
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Transform {
+    width: Option<u32>,
+    height: Option<u32>,
+    fit: Fit,
+    format: Option<Format>,
+    quality: Option<u8>,
+    dpr: Option<u8>,
+}
+
+impl Transform {
+    /// No change: the image at its own size, in the default format and quality.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The width in CSS pixels: `w`.
+    #[must_use]
+    pub fn width(mut self, width: u32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// The height in CSS pixels: `h`.
+    #[must_use]
+    pub fn height(mut self, height: u32) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    /// How the image fits the width and height: `fit`.
+    #[must_use]
+    pub fn fit(mut self, fit: Fit) -> Self {
+        self.fit = fit;
+        self
+    }
+
+    /// The output format: `fm`. Without it, the route uses `IMAGE_FORMAT`, or the source file's
+    /// format.
+    #[must_use]
+    pub fn format(mut self, format: Format) -> Self {
+        self.format = Some(format);
+        self
+    }
+
+    /// The quality from 1 to 100 for lossy formats: `q`. Without it, the route uses
+    /// `IMAGE_QUALITY`.
+    #[must_use]
+    pub fn quality(mut self, quality: u8) -> Self {
+        self.quality = Some(quality);
+        self
+    }
+
+    /// The device pixel ratio from 1 to 4, which multiplies the width and height: `dpr`.
+    #[must_use]
+    pub fn dpr(mut self, dpr: u8) -> Self {
+        self.dpr = (dpr != 1).then_some(dpr);
+        self
+    }
+
+    /// The parameters as a query string, always in the same order and without defaults, such as
+    /// `w=400&fit=cover&fm=webp`. The signature covers this string, so two URLs with the same
+    /// parameters in another order or encoding sign and cache the same.
+    #[must_use]
+    pub fn query(&self) -> String {
+        let mut query = String::new();
+        let mut pair = |key: &str, value: &dyn fmt::Display| {
+            let separator = if query.is_empty() { "" } else { "&" };
+            let _ = write!(query, "{separator}{key}={value}");
+        };
+
+        if let Some(width) = self.width {
+            pair("w", &width);
+        }
+        if let Some(height) = self.height {
+            pair("h", &height);
+        }
+        if self.fit != Fit::ScaleDown {
+            pair("fit", &self.fit.as_str());
+        }
+        if let Some(format) = self.format {
+            pair("fm", &format);
+        }
+        if let Some(quality) = self.quality {
+            pair("q", &quality);
+        }
+        if let Some(dpr) = self.dpr {
+            pair("dpr", &dpr);
+        }
+
+        query
+    }
+
+    /// The width and height an image of `source` size comes out at.
+    #[must_use]
+    pub fn output_size(&self, source: (u32, u32)) -> (u32, u32) {
+        let dpr = u32::from(self.dpr.unwrap_or(1));
+        let width = self.width.map(|width| width.saturating_mul(dpr).max(1));
+        let height = self.height.map(|height| height.saturating_mul(dpr).max(1));
+
+        match (self.fit, width, height) {
+            (Fit::Resize, ..) => (width.unwrap_or(source.0), height.unwrap_or(source.1)),
+            (Fit::Cover | Fit::Contain, Some(width), Some(height)) => (width, height),
+            (Fit::Scale | Fit::Cover | Fit::Contain, ..) => scaled_size(source, width, height, true),
+            (Fit::ScaleDown, ..) => scaled_size(source, width, height, false),
+        }
+    }
+
+    /// Applies the size and fit to `image`. A `cover` or `contain` without both a width and a
+    /// height scales instead.
+    #[must_use]
+    pub fn apply(&self, image: Image) -> Image {
+        let (width, height) = self.output_size(image.size());
+
+        match (self.fit, self.width.is_some() && self.height.is_some()) {
+            (Fit::Cover, true) => image.cover(width, height),
+            (Fit::Contain, true) => image.contain(width, height),
+            _ => image.resize(width, height),
+        }
+    }
+
+    /// Checks the parameters against `config`, as the route does before it reads an image.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the width or height times the `dpr` is over `IMAGE_MAX_DIMENSION`, when the
+    /// quality isn't 1 to 100, the `dpr` isn't 1 to 4, or `cover` or `contain` miss a side.
+    pub fn validate(&self, config: &ImageConfig) -> Result<(), Error> {
+        let dpr = u32::from(self.dpr.unwrap_or(1));
+        if !(1..=4).contains(&dpr) {
+            return Err(Error::InvalidParameter("dpr must be 1 to 4".to_owned()));
+        }
+        for (name, side) in [("w", self.width), ("h", self.height)] {
+            match side {
+                Some(0) => return Err(Error::InvalidParameter(format!("{name} must be at least 1"))),
+                Some(side) if side.saturating_mul(dpr) > config.max_dimension => {
+                    return Err(Error::InvalidParameter(format!(
+                        "{name} times dpr must be {} or less",
+                        config.max_dimension
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if self.quality.is_some_and(|quality| !(1..=100).contains(&quality)) {
+            return Err(Error::InvalidParameter("q must be 1 to 100".to_owned()));
+        }
+        if matches!(self.fit, Fit::Cover | Fit::Contain) && (self.width.is_none() || self.height.is_none()) {
+            return Err(Error::InvalidParameter(format!(
+                "fit={} needs both w and h",
+                self.fit.as_str()
+            )));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn output_format(&self) -> Option<Format> {
+        self.format
+    }
+
+    pub(crate) fn output_quality(&self) -> Option<u8> {
+        self.quality
+    }
+
+    /// Reads a query string as the route gets it, and returns the parameters and the signature.
+    /// Unknown, repeated or malformed parameters fail, so they can't make new cache entries.
+    pub(crate) fn parse(query: &str) -> Result<(Self, Option<String>), Error> {
+        let mut transform = Self::new();
+        let mut signature = None;
+        let mut seen = Vec::new();
+
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if seen.contains(&key) {
+                return Err(Error::InvalidParameter(format!("`{key}` appears twice")));
+            }
+            seen.push(key);
+
+            if !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+                return Err(Error::InvalidParameter(format!("`{key}` has an invalid value")));
+            }
+
+            match key {
+                "w" => transform.width = Some(number(key, value)?),
+                "h" => transform.height = Some(number(key, value)?),
+                "fit" => transform.fit = value.parse()?,
+                "fm" => {
+                    transform.format = Some(value.parse().map_err(|_| {
+                        Error::InvalidParameter(format!("fm must be jpg, png, webp, avif or gif, not `{value}`"))
+                    })?);
+                }
+                "q" => transform.quality = Some(number(key, value)?),
+                "dpr" => transform = transform.dpr(number(key, value)?),
+                "s" => signature = Some(value.to_owned()),
+                _ => return Err(Error::InvalidParameter(format!("`{key}` isn't a parameter"))),
+            }
+        }
+
+        Ok((transform, signature))
+    }
+}
+
+fn number<T: FromStr>(key: &str, value: &str) -> Result<T, Error> {
+    value
+        .parse()
+        .map_err(|_| Error::InvalidParameter(format!("`{key}` must be a whole number")))
+}
+
+/// The signature of `path` with `transform`: 32 hex characters of HMAC-SHA256.
+pub(crate) fn sign(key: &[u8], path: &str, transform: &Transform) -> String {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(path.trim_start_matches('/').as_bytes());
+    mac.update(b"?");
+    mac.update(transform.query().as_bytes());
+
+    mac.finalize().into_bytes()[..16]
+        .iter()
+        .fold(String::with_capacity(32), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// Compares in time that depends on the length only, not on where the bytes differ.
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+}
