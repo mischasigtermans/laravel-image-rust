@@ -6,7 +6,7 @@ use std::str::FromStr;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use crate::image::{Format, Image, cover_crop, pixels, resize_cost, scaled_size, table_budget};
+use crate::image::{Format, Image, pixels, scaled_size};
 use crate::{Error, ImageConfig};
 
 /// How [`Transform`] fits an image to its width and height: the `fit` URL parameter.
@@ -190,10 +190,8 @@ impl Transform {
         }
     }
 
-    /// Like [`apply`](Self::apply), after the checks the route makes on the decoded image:
-    /// refuses a result over `max_pixels`, and a resize whose working memory is over what that
-    /// limit allows. Use it with [`validate`](Self::validate) for sizes from users outside the
-    /// route, since `validate` doesn't know the image.
+    /// Like [`apply`](Self::apply), after the route's checks: refuses a result over
+    /// `max_pixels`, and a resize whose working image would be.
     ///
     /// # Errors
     ///
@@ -241,21 +239,10 @@ impl Transform {
         Ok(())
     }
 
-    /// Refuses a result over `max_pixels`, and a resize whose working memory is over what the
-    /// limit allows: an image between its two passes over `max_pixels`, such as a wide image
-    /// stretched tall and narrow, or filter tables over 4 bytes a pixel of it and 1 MiB, such as
-    /// a long thin image shrunk along its length. Each fit is measured on what it resizes: the
-    /// cropped part for `cover`, and the scaled image inside the padding for `contain`. A side
-    /// that doesn't change costs nothing.
+    /// Refuses a result over `max_pixels`, and a resize whose working memory would be over 4
+    /// bytes a pixel of it and 1 MiB.
     pub(crate) fn check_size(&self, source: (u32, u32), max_pixels: u64) -> Result<(), Error> {
         let output = self.output_size(source);
-        let whole = (f64::from(source.0), f64::from(source.1));
-        let (crop, resized) = match (self.fit, self.width.is_some() && self.height.is_some()) {
-            (Fit::Cover, true) => (cover_crop(source, output), output),
-            (Fit::Contain, true) => (whole, scaled_size(source, Some(output.0), Some(output.1), true)),
-            _ => (whole, output),
-        };
-
         if pixels(output) > max_pixels {
             return Err(Error::TooLarge {
                 width: output.0,
@@ -263,19 +250,34 @@ impl Transform {
                 max_pixels,
             });
         }
-        let (working, tables) = resize_cost(source, crop, resized);
-        if working > max_pixels {
-            return Err(Error::WorkingMemory {
-                bytes: working.saturating_mul(4),
-                max_bytes: max_pixels.saturating_mul(4),
-            });
+        if output == source {
+            return Ok(());
         }
-        let max_bytes = table_budget(max_pixels);
-        if tables > max_bytes {
-            return Err(Error::WorkingMemory {
-                bytes: tables,
-                max_bytes,
-            });
+
+        // An image as wide as the source the resizer reads and as tall as the result, between
+        // its passes. Cover reads a crop, and contain resizes inside its padding.
+        let (read_width, height) = match (self.fit, self.width.is_some() && self.height.is_some()) {
+            (Fit::Cover, true) => (
+                (u64::from(output.0) * u64::from(source.1))
+                    .div_ceil(u64::from(output.1))
+                    .min(u64::from(source.0)),
+                output.1,
+            ),
+            (Fit::Contain, true) => (
+                u64::from(source.0),
+                scaled_size(source, Some(output.0), Some(output.1), true).1,
+            ),
+            _ => (u64::from(source.0), output.1),
+        };
+        // And the filter tables, well over the 60 bytes per source pixel of a side they take.
+        let sides = [source.0, source.1, output.0, output.1]
+            .map(u64::from)
+            .iter()
+            .sum::<u64>();
+        let bytes = read_width * u64::from(height) * 4 + sides * 128;
+        let max_bytes = max_pixels.saturating_mul(4).saturating_add(1024 * 1024);
+        if bytes > max_bytes {
+            return Err(Error::WorkingMemory { bytes, max_bytes });
         }
 
         Ok(())
@@ -387,15 +389,16 @@ mod tests {
     fn a_resize_is_refused_when_its_working_image_is_over_the_limit() {
         // 40,000 pixels in and 4,000 out, but 16 million between the passes.
         let stretch = Transform::new().width(1).height(4000).fit(Fit::Resize);
-        assert_eq!(
+        assert!(matches!(
             stretch.check_size((4000, 10), 50_000),
-            Err(Error::WorkingMemory {
-                bytes: 4000 * 4000 * 4,
-                max_bytes: 200_000
-            })
-        );
-        assert_eq!(stretch.check_size((4000, 10), 16_000_000), Ok(()));
+            Err(Error::WorkingMemory { .. })
+        ));
+        assert_eq!(stretch.check_size((4000, 10), 17_000_000), Ok(()));
         assert!(stretch.apply_with_limit(Image::create(4000, 10), 50_000).is_err());
+
+        // A long strip shrunk along its length needs large filter tables.
+        let shrink = Transform::new().width(1).height(1).fit(Fit::Resize);
+        assert!(shrink.check_size((25_000, 1), 50_000).is_err());
 
         // A plain thumbnail stays well within it.
         let thumbnail = Transform::new().width(400).height(300).fit(Fit::Cover);
@@ -403,28 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_is_refused_when_its_filter_tables_are_over_the_limit() {
-        // A 25,000 by 1 strip to 1 by 1: both images are tiny, but the filter reads 150,001
-        // source pixels for the one target pixel, at 10 bytes each. The height doesn't change, so
-        // it has no pass.
-        let (working, tables) = resize_cost((25_000, 1), (25_000.0, 1.0), (1, 1));
-        assert_eq!((working, tables), (0, 150_001 * 10 + 48));
-
-        let shrink = Transform::new().width(1).height(1).fit(Fit::Resize);
-        assert_eq!(
-            shrink.check_size((25_000, 1), 50_000),
-            Err(Error::WorkingMemory {
-                bytes: 150_001 * 10 + 48,
-                max_bytes: 200_000 + 1024 * 1024
-            })
-        );
-        assert_eq!(shrink.check_size((25_000, 1), 1_000_000), Ok(()));
-    }
-
-    #[test]
-    fn an_image_that_keeps_its_size_costs_nothing_to_resize() {
-        // No pass runs, so no table is built, however long the image.
-        assert_eq!(resize_cost((12_000, 1), (12_000.0, 1.0), (12_000, 1)), (0, 0));
+    fn an_image_that_keeps_its_size_or_swaps_its_sides_isnt_refused() {
         assert_eq!(Transform::new().check_size((12_000, 1), 12_000), Ok(()));
         assert_eq!(
             Transform::new()
@@ -432,14 +414,6 @@ mod tests {
                 .map(|image| image.size()),
             Ok((12_000, 1))
         );
-    }
-
-    #[test]
-    fn the_working_image_is_charged_in_the_order_the_passes_run() {
-        // 10 by 150 to 150 by 10: the vertical pass runs first, into a 10 by 10 image, not the
-        // 150 by 150 the other order would take.
-        let (working, _) = resize_cost((10, 150), (10.0, 150.0), (150, 10));
-        assert_eq!(working, 100);
         let resize = Transform::new().width(150).height(10).fit(Fit::Resize);
         assert_eq!(resize.check_size((10, 150), 1500), Ok(()));
     }
@@ -474,9 +448,5 @@ mod tests {
             assert_eq!(transform.check_size((100, 10), 2_000), Ok(()), "{fit:?}");
             assert_eq!((transform.apply(Image::create(100, 10)).size()), (10, 100), "{fit:?}");
         }
-
-        // The same stretch as a resize goes through a 100 by 100 image.
-        let resize = Transform::new().width(10).height(100).fit(Fit::Resize);
-        assert!(resize.check_size((100, 10), 2_000).is_err());
     }
 }

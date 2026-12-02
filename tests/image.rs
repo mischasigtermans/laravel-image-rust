@@ -257,7 +257,8 @@ fn every_format_encodes_and_reads_back() {
     for format in [Format::Jpeg, Format::Png, Format::Webp, Format::Avif, Format::Gif] {
         let bytes = image.encode(format, 70).unwrap();
         assert_eq!(image::guess_format(&bytes).unwrap().to_mime_type(), format.mime_type());
-        if format != Format::Avif {
+        // AVIF isn't read, and pure Rust writes lossless WebP, which isn't either.
+        if format != Format::Avif && (format != Format::Webp || cfg!(feature = "webp-lossy")) {
             let read = Image::read(&bytes).unwrap();
             assert_eq!((size(&read), read.source_format()), ((80, 40), Some(format)));
         }
@@ -403,27 +404,12 @@ fn config_validation_keeps_the_cache_below_the_disk_root() {
 /// A 2 by 2 WebP in the extended format, with an ICC profile chunk that claims `icc_size`
 /// bytes but holds 4.
 fn webp_with_icc_chunk(icc_size: u32) -> Vec<u8> {
-    let simple = encode(
-        &image::DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, Rgb([10, 20, 30]))),
-        ImageFormat::WebP,
-    );
-    assert_eq!(&simple[12..16], b"VP8L");
-
-    let mut chunks = Vec::new();
-    chunks.extend_from_slice(b"VP8X");
-    chunks.extend_from_slice(&10u32.to_le_bytes());
-    // The ICC flag, three reserved bytes, then the width and height less one, in 3 bytes each.
-    chunks.extend_from_slice(&[0x20, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
-    chunks.extend_from_slice(&simple[12..]);
+    let mut chunks = RED_VP8[12..].to_vec();
     chunks.extend_from_slice(b"ICCP");
     chunks.extend_from_slice(&icc_size.to_le_bytes());
     chunks.extend_from_slice(&[0; 4]);
 
-    let mut bytes = b"RIFF".to_vec();
-    bytes.extend_from_slice(&u32::try_from(chunks.len() + 4).unwrap().to_le_bytes());
-    bytes.extend_from_slice(b"WEBP");
-    bytes.extend_from_slice(&chunks);
-    bytes
+    extended_webp(0x20, &chunks)
 }
 
 #[test]
@@ -495,114 +481,17 @@ fn an_animated_webp_is_refused() {
     assert!(matches!(error, Error::UnsupportedFormat(_)), "{error}");
 }
 
-/// Writes bits from the lowest of each byte up, as a lossless WebP stream holds them.
-#[derive(Default)]
-struct Bits {
-    bytes: Vec<u8>,
-    count: usize,
-}
-
-impl Bits {
-    fn put(&mut self, value: u32, count: u32) {
-        for bit in 0..count {
-            if self.count.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            *self.bytes.last_mut().unwrap() |= u8::from(value >> bit & 1 == 1) << (self.count % 8);
-            self.count += 1;
-        }
-    }
-
-    /// A Huffman code with one symbol, which takes no bits to read.
-    fn single(&mut self, symbol: u32) {
-        self.put(1, 1);
-        self.put(0, 1);
-        if symbol < 2 {
-            self.put(0, 1);
-            self.put(symbol, 1);
-        } else {
-            self.put(1, 1);
-            self.put(symbol, 8);
-        }
-    }
-}
-
-/// A lossless stream of `size` whose entropy image names group `last_group`, so the decoder
-/// builds `last_group + 1` groups of five codes. Every code has one symbol, so the stream is
-/// small however many groups it names, and every pixel is transparent black.
-fn lossless_stream(size: (u32, u32), header: bool, last_group: u32) -> Vec<u8> {
-    let mut bits = Bits::default();
-    if header {
-        bits.put(0x2f, 8);
-        bits.put(size.0 - 1, 14);
-        bits.put(size.1 - 1, 14);
-        bits.put(0, 4);
-    }
-    // No transforms, no colour cache, then an entropy image of 4 by 4 blocks.
-    bits.put(0, 2);
-    bits.put(1, 1);
-    bits.put(0, 3);
-    // The entropy image: no colour cache, and green and red that name the group.
-    bits.put(0, 1);
-    for symbol in [last_group & 0xff, last_group >> 8, 0, 0, 0] {
-        bits.single(symbol);
-    }
-    for _ in 0..=last_group * 5 + 4 {
-        bits.single(0);
-    }
-    bits.bytes
-}
-
-fn riff(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-    let mut body = b"WEBP".to_vec();
-    for (fourcc, data) in chunks {
-        body.extend_from_slice(*fourcc);
-        body.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
-        body.extend_from_slice(data);
-        if data.len() % 2 == 1 {
-            body.push(0);
-        }
-    }
-
-    let mut bytes = b"RIFF".to_vec();
-    bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
-    bytes.extend_from_slice(&body);
-    bytes
-}
-
 #[test]
-fn a_lossless_webp_whose_huffman_codes_are_over_the_limit_is_refused() {
-    let one_group = riff(&[(b"VP8L", &lossless_stream((8, 8), true, 0))]);
-    assert_eq!(size(&Image::read_with_limit(&one_group, 64).unwrap()), (8, 8));
-    let encoded = encode(
+fn lossless_webp_is_refused_and_lossy_is_read() {
+    let lossless = encode(
         &image::DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb([10, 20, 30]))),
         ImageFormat::WebP,
     );
-    assert_eq!(size(&Image::read_with_limit(&encoded, 64).unwrap()), (8, 8));
+    assert_eq!(&lossless[12..16], b"VP8L");
+    let error = Image::read(&lossless).unwrap_err();
+    assert!(matches!(error, Error::UnsupportedFormat(_)), "{error}");
 
-    // 65,536 groups in a 164 KiB file: the decoder takes them, and builds every code.
-    let many_groups = riff(&[(b"VP8L", &lossless_stream((8, 8), true, 0xffff))]);
-    assert!(many_groups.len() < 200_000);
-    assert_eq!(decode(&many_groups).width(), 8);
-
-    let error = Image::read_with_limit(&many_groups, 64).unwrap_err();
-    assert!(matches!(error, Error::WorkingMemory { .. }), "{error}");
-    // With room for the codes, it's read.
-    assert_eq!(size(&Image::read_with_limit(&many_groups, 40_000_000).unwrap()), (8, 8));
-}
-
-#[test]
-fn a_lossy_webp_whose_lossless_alpha_has_too_many_codes_is_refused() {
-    let with_alpha = |last_group| {
-        let mut alpha = vec![1];
-        alpha.extend_from_slice(&lossless_stream((2, 2), false, last_group));
-        let header = [0x10, 0, 0, 0, 1, 0, 0, 1, 0, 0];
-        riff(&[(b"VP8X", &header), (b"ALPH", &alpha), (b"VP8 ", &RED_VP8[20..])])
-    };
-
-    assert!(Image::read_with_limit(&with_alpha(0), 4).unwrap().has_alpha());
-    let error = Image::read_with_limit(&with_alpha(0xffff), 4).unwrap_err();
-    assert!(matches!(error, Error::WorkingMemory { .. }), "{error}");
+    assert_eq!(size(&Image::read(&RED_VP8).unwrap()), (2, 2));
 }
 
 #[test]

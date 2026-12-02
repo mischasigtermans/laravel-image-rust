@@ -116,13 +116,9 @@ impl IntoResponse for ImageResponse {
 /// mount it yourself, set the route to an empty string in `with_config` and register this
 /// handler on a URI that ends in `{*path}`.
 ///
-/// It answers `400` for an unknown or invalid parameter, `403` for a missing or wrong
-/// signature, `404` for a missing file, and `422` for a file that isn't an image, is over 64 MiB,
-/// or is over `IMAGE_MAX_PIXELS` or would need more to resize. The result is cached on
-/// `IMAGE_CACHE_DISK`, and a request with a matching `If-None-Match`, or `*`, gets a `304` once
-/// the result is cached or made. The `ETag` is weak: it names the parameters and the source's
-/// revision.
-/// Requests for a result that's being made wait for it instead of making it again.
+/// It answers `400` for a bad parameter, `403` for a bad signature, `404` for a missing file, and
+/// `422` for a file that isn't an image or is too large. Results are cached on
+/// `IMAGE_CACHE_DISK`, with a weak `ETag` and `304` responses.
 ///
 /// # Errors
 ///
@@ -199,7 +195,8 @@ pub async fn show(Params(path): Params<String>, request: Request) -> laravel::Re
         return Ok(respond(Bytes::new()));
     }
 
-    let max_cached = max_cached_bytes(config.max_pixels);
+    // The largest image's pixels at 4 bytes each, and room for a profile and the format's own.
+    let max_cached = config.max_pixels.saturating_mul(4).saturating_add(16 * 1024 * 1024);
     if let Some(bytes) = read_cache(&cache, &cache_file, max_cached).await? {
         return Ok(respond(bytes));
     }
@@ -279,10 +276,16 @@ async fn generate(
     #[cfg(test)]
     tests::GENERATED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-    let bytes = source
-        .get_with_limit(path, MAX_SOURCE_BYTES)
-        .await
-        .map_err(|error| source_error(error, MAX_SOURCE_BYTES))?;
+    let bytes = source.get_with_limit(path, MAX_SOURCE_BYTES).await.map_err(|error| {
+        if error.is::<TooLarge>() {
+            Error::FileTooLarge {
+                max_size: MAX_SOURCE_BYTES,
+            }
+            .into()
+        } else {
+            not_found(error)
+        }
+    })?;
 
     let image = laravel::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
         let image = Image::read_with_limit(&bytes, max_pixels)?;
@@ -318,12 +321,6 @@ fn cache_key(
         env!("CARGO_PKG_VERSION"),
         transform.query(),
     ))[..16])
-}
-
-/// The largest result the route caches, and reads back from the cache: the largest image's
-/// pixels at 4 bytes each, and room for a colour profile and the format's overhead.
-fn max_cached_bytes(max_pixels: u64) -> u64 {
-    max_pixels.saturating_mul(4).saturating_add(16 * 1024 * 1024)
 }
 
 /// The cached result, or `None` when there's none yet.
@@ -419,15 +416,6 @@ pub(crate) fn disk(name: Option<&str>) -> laravel::Result<Disk> {
     match name {
         Some(name) => storage::disk(name),
         None => storage::default_disk(),
-    }
-}
-
-/// A missing source is a `404`, and one over the size limit a `422`.
-fn source_error(error: laravel::Error, max_size: u64) -> laravel::Error {
-    if error.is::<TooLarge>() {
-        Error::FileTooLarge { max_size }.into()
-    } else {
-        not_found(error)
     }
 }
 

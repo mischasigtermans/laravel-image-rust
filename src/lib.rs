@@ -20,7 +20,6 @@ mod command;
 mod image;
 mod route;
 mod transform;
-mod webp;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -164,8 +163,7 @@ pub enum Error {
         /// The limit.
         max_pixels: u64,
     },
-    /// Decoding or resizing the image would take more working memory than the pixel limit allows:
-    /// 4 bytes a pixel of it, and 1 MiB more for tables.
+    /// Resizing the image would take more working memory than the pixel limit allows.
     #[error("the image needs {bytes} bytes of working memory, over the limit of {max_bytes}")]
     #[status(422)]
     WorkingMemory {

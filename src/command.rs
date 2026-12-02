@@ -18,7 +18,13 @@ pub async fn clear(
     let config = laravel::config().section::<ImageConfig>().clone();
     let root = config.cache_path.trim_matches('/');
     let directory = match &path {
-        Some(path) => format!("{root}/{}", source_path(path)?),
+        Some(path) if path.contains('\\') || path.split('/').any(|part| matches!(part, "" | "." | "..")) => {
+            return Err(Error::InvalidParameter(format!(
+                "`{path}` isn't a source image's path, such as `photos/beach.jpg`"
+            ))
+            .into());
+        }
+        Some(path) => format!("{root}/{path}"),
         None => root.to_string(),
     };
 
@@ -32,16 +38,4 @@ pub async fn clear(
     }
 
     Ok(())
-}
-
-/// The path as it is, when it names a source or a folder of them. Only no path at all clears
-/// every image.
-fn source_path(path: &str) -> Result<&str, Error> {
-    if path.split('/').any(|part| matches!(part, "" | "." | "..")) || path.contains('\\') {
-        return Err(Error::InvalidParameter(format!(
-            "`{path}` isn't a source image's path, such as `photos/beach.jpg`"
-        )));
-    }
-
-    Ok(path)
 }
