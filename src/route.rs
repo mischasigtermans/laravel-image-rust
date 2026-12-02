@@ -286,9 +286,8 @@ async fn generate(
 
     let image = laravel::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
         let image = Image::read_with_limit(&bytes, max_pixels)?;
-        transform.check_size(image.size(), max_pixels)?;
 
-        transform.apply(image).encode(format, quality)
+        transform.apply_with_limit(image, max_pixels)?.encode(format, quality)
     })
     .await??;
 

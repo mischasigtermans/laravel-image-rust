@@ -118,6 +118,16 @@ async fn if_none_match_star_doesnt_hide_a_failure() {
 }
 
 #[laravel::test]
+async fn an_image_served_at_its_own_size_isnt_charged_for_a_resize() {
+    let (app, disk) = app_with_photo(configure().with_envs([("IMAGE_MAX_PIXELS", "12000")])).await;
+    app.scope(async || disk.put("photos/line.png", photo(12_000, 1)).await.unwrap())
+        .await;
+
+    let url = url(&app, "photos/line.png", Transform::new()).await;
+    app.get(&url).await.assert_ok();
+}
+
+#[laravel::test]
 async fn cover_and_contain_within_the_pixel_limit_are_served() {
     let (app, disk) = app_with_photo(configure().with_envs([("IMAGE_MAX_PIXELS", "2000")])).await;
     app.scope(async || disk.put("photos/wide.png", photo(100, 10)).await.unwrap())

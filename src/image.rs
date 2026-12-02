@@ -42,6 +42,9 @@ const COEFFICIENT_BYTES: f64 = 10.0;
 /// The bytes the resizer keeps per target pixel of a side besides its coefficients.
 const BOUND_BYTES: f64 = 48.0;
 
+/// What tables built from an image may take besides 4 bytes a pixel of the limit: 1 MiB.
+const TABLE_ALLOWANCE: u64 = 1024 * 1024;
+
 /// A format an [`Image`] encodes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -197,8 +200,9 @@ impl Image {
     /// # Errors
     ///
     /// Fails when the bytes aren't an image in a format it reads, the image is too large, or a
-    /// WebP is animated, has a frame that isn't its canvas's size, or has an ICC profile or EXIF
-    /// that claims more bytes than the file holds.
+    /// WebP is animated, has a frame that isn't its canvas's size, has an ICC profile or EXIF
+    /// that claims more bytes than the file holds, or is lossless with Huffman codes whose tables
+    /// would take more than 4 bytes a pixel of the limit and 1 MiB.
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
         Self::read_with_limit(bytes, crate::max_pixels())
     }
@@ -709,34 +713,45 @@ pub(crate) fn cover_crop(source: (u32, u32), target: (u32, u32)) -> (f64, f64) {
 }
 
 /// What a resize of the `crop` of a `source` image to `target` holds besides the two images: the
-/// size of the image between its two passes, and the bytes of its filter tables.
+/// pixels of the image between its two passes, and the bytes of its filter tables.
 ///
-/// For each side, the resizer keeps a table of `window` coefficients for every target pixel, as
-/// `f64` and again as `i16`, where the window grows with how much the side shrinks. A long thin
-/// source shrunk along its length needs a large table, though neither image is large.
-pub(crate) fn resize_cost(source: (u32, u32), crop: (f64, f64), target: (u32, u32)) -> ((u32, u32), u64) {
-    // Per side: the source pixels the filter reads, and the table's bytes.
+/// Only a side that changes gets a pass. For each, the resizer keeps a table of `window`
+/// coefficients for every target pixel, as `f64` and again as `i16`, where the window grows with
+/// how much the side shrinks. A long thin source shrunk along its length needs a large table,
+/// though neither image is large. With both passes, the resizer runs the vertical one first, into
+/// an image as wide as the source pixels the horizontal one reads and as tall as the target.
+pub(crate) fn resize_cost(source: (u32, u32), crop: (f64, f64), target: (u32, u32)) -> (u64, u64) {
+    // Per side, when it changes: the source pixels the filter reads, and the table's bytes.
     let side = |source: u32, crop: f64, target: u32| {
+        // Whole numbers, so they're equal or at least 1 apart.
+        if (crop - f64::from(target)).abs() < 0.5 && (crop - f64::from(source)).abs() < 0.5 {
+            return None;
+        }
         let radius = LANCZOS3_SUPPORT * (crop / f64::from(target)).max(1.0);
         let span = (crop + 2.0 * radius).ceil().min(f64::from(source));
         let window = radius.ceil() * 2.0 + 1.0;
         let table = f64::from(target) * (window * COEFFICIENT_BYTES + BOUND_BYTES);
 
-        (whole(span), whole(table))
+        Some((whole(span), whole(table)))
     };
-    let (span_width, table_width) = side(source.0, crop.0, target.0);
-    let (span_height, table_height) = side(source.1, crop.1, target.1);
+    let horizontal = side(source.0, crop.0, target.0);
+    let vertical = side(source.1, crop.1, target.1);
 
-    // The two passes run in either order, so the larger image between them is taken.
-    let working = [
-        (u32::try_from(span_width).unwrap_or(u32::MAX), target.1),
-        (target.0, u32::try_from(span_height).unwrap_or(u32::MAX)),
-    ]
-    .into_iter()
-    .max_by_key(|&size| pixels(size))
-    .expect("two sizes");
+    let working = match (horizontal, vertical) {
+        (Some((span, _)), Some(_)) => span.saturating_mul(u64::from(target.1)),
+        _ => 0,
+    };
+    let tables = [horizontal, vertical]
+        .into_iter()
+        .flatten()
+        .fold(0u64, |sum, (_, table)| sum.saturating_add(table));
 
-    (working, table_width.saturating_add(table_height))
+    (working, tables)
+}
+
+/// The bytes tables built for an image may take: 4 bytes a pixel of the limit, and 1 MiB.
+pub(crate) fn table_budget(max_pixels: u64) -> u64 {
+    max_pixels.saturating_mul(4).saturating_add(TABLE_ALLOWANCE)
 }
 
 /// A float as a whole number, rounded up. A float cast saturates, so a huge one stays huge.
@@ -770,7 +785,8 @@ fn is_rgb_profile(profile: &[u8]) -> bool {
 }
 
 /// Checks a WebP's layout before the decoder sees it, and returns whether its ICC profile and
-/// EXIF are small enough to read.
+/// EXIF are small enough to read. It also refuses a lossless stream whose Huffman codes would take
+/// more than [`table_budget`] allows.
 ///
 /// The decoder allocates what a chunk's header claims before it reads the chunk, and decodes a
 /// frame before it compares the frame's size with the canvas. So this refuses an animation, a
@@ -781,6 +797,9 @@ fn check_webp(bytes: &[u8], max_pixels: u64) -> Result<bool, Error> {
     // Chunks start after `RIFF`, the file's size and `WEBP`.
     let (fourcc, data) = webp_chunk(bytes, 12).ok_or_else(cut_short)?;
 
+    // The lossless streams: the image's, and that of its alpha when a lossy image has one.
+    let mut lossless = (fourcc == *b"VP8L").then_some(data);
+    let mut alpha = None;
     let (canvas, frame, metadata_fits) = if fourcc == *b"VP8X" {
         let canvas = (
             read_u24(data, 4).ok_or_else(cut_short)? + 1,
@@ -804,7 +823,9 @@ fn check_webp(bytes: &[u8], max_pixels: u64) -> Result<bool, Error> {
                 }
                 b"VP8 " | b"VP8L" if frame.is_none() => {
                     frame = Some(webp_frame_size(fourcc, data).ok_or_else(cut_short)?);
+                    lossless = (fourcc == *b"VP8L").then_some(data);
                 }
+                b"ALPH" if alpha.is_none() => alpha = Some(data),
                 _ => {}
             }
             let size = usize::try_from(size).unwrap_or(usize::MAX);
@@ -833,13 +854,33 @@ fn check_webp(bytes: &[u8], max_pixels: u64) -> Result<bool, Error> {
         });
     }
 
+    // A lossless stream says how many Huffman codes the decoder builds, and the decoder builds
+    // them outside its allocation limit. An alpha chunk whose first byte's low bits are 1 holds a
+    // lossless stream without its header, which a lossy image's decoder reads.
+    let mut huffman = 0;
+    if let Some(stream) = lossless {
+        huffman += crate::webp::huffman_bytes(stream, canvas, true)?;
+    } else if let Some(alpha) = alpha.filter(|alpha| alpha.first().is_some_and(|info| info & 0b11 == 1)) {
+        huffman += crate::webp::huffman_bytes(&alpha[1..], canvas, false)?;
+    }
+    let max_bytes = table_budget(max_pixels);
+    if huffman > max_bytes {
+        return Err(Error::WorkingMemory {
+            bytes: huffman,
+            max_bytes,
+        });
+    }
+
     Ok(metadata_fits)
 }
 
-/// The fourcc of the WebP chunk at `position`, and the bytes of the file after its header.
+/// The fourcc of the WebP chunk at `position`, and its data: as many bytes as its header claims,
+/// or as the file holds when that's fewer.
 fn webp_chunk(bytes: &[u8], position: usize) -> Option<([u8; 4], &[u8])> {
     let fourcc = bytes.get(position..position.checked_add(4)?)?;
-    let data = bytes.get(position.checked_add(8)?..)?;
+    let size = u32::from_le_bytes(bytes.get(position + 4..position.checked_add(8)?)?.try_into().ok()?);
+    let data = bytes.get(position + 8..)?;
+    let data = &data[..usize::try_from(size).map_or(data.len(), |size| size.min(data.len()))];
 
     Some((fourcc.try_into().ok()?, data))
 }
