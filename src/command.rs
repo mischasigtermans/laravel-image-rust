@@ -1,12 +1,13 @@
 use laravel::console::{Console, command};
 
-use crate::ImageConfig;
+use crate::{Error, ImageConfig};
 
 /// Delete cached images: every one, or those made from one source image.
 ///
 /// # Errors
 ///
-/// Fails when the cache disk can't delete the directory.
+/// Fails when the path is empty or has an empty, `.` or `..` part, or when the cache disk can't
+/// delete the directory.
 #[command("image:clear")]
 pub async fn clear(
     /// Only the images made from this source, such as `photos/beach.jpg`.
@@ -16,7 +17,7 @@ pub async fn clear(
     let config = laravel::config().section::<ImageConfig>().clone();
     let root = config.cache_path.trim_matches('/');
     let directory = match &path {
-        Some(path) => format!("{root}/{}", path.trim_start_matches('/')),
+        Some(path) => format!("{root}/{}", source_path(path)?),
         None => root.to_string(),
     };
 
@@ -30,4 +31,15 @@ pub async fn clear(
     }
 
     Ok(())
+}
+
+/// The path as it is, when it names one source. Only no path at all clears every image.
+fn source_path(path: &str) -> Result<&str, Error> {
+    if path.split('/').any(|part| matches!(part, "" | "." | "..")) || path.contains('\\') {
+        return Err(Error::InvalidParameter(format!(
+            "`{path}` isn't a source image's path, such as `photos/beach.jpg`"
+        )));
+    }
+
+    Ok(path)
 }

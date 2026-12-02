@@ -94,6 +94,58 @@ async fn the_route_serves_a_resized_image_and_caches_it() {
         .await
         .assert_status(304)
         .assert_header("etag", &etag);
+    app.get(&url)
+        .header("if-none-match", format!("\"other\", W/{etag}"))
+        .await
+        .assert_status(304);
+}
+
+#[laravel::test]
+async fn image_private_keeps_results_out_of_shared_caches() {
+    let (app, _disk) = app_with_photo(configure().with_envs([("IMAGE_PRIVATE", "true")])).await;
+    let url = url(&app, "photos/beach.png", Transform::new().width(100)).await;
+
+    let response = app.get(&url).await;
+    response
+        .assert_ok()
+        .assert_header("cache-control", "private, max-age=31536000");
+    let etag = response.header("etag").unwrap().to_owned();
+
+    app.get(&url)
+        .header("if-none-match", &etag)
+        .await
+        .assert_status(304)
+        .assert_header("cache-control", "private, max-age=31536000");
+}
+
+#[laravel::test]
+async fn a_source_over_the_size_limit_is_a_422() {
+    let (app, disk) = app_with_photo(configure()).await;
+    app.scope(async || {
+        disk.put("photos/huge.png", vec![0; 64 * 1024 * 1024 + 1])
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let url = url(&app, "photos/huge.png", Transform::new().width(100)).await;
+    app.get(&url).await.assert_status(422);
+}
+
+#[laravel::test]
+async fn a_stretch_whose_working_image_is_over_the_pixel_limit_is_a_422() {
+    let (app, disk) = app_with_photo(configure().with_envs([("IMAGE_MAX_PIXELS", "50000")])).await;
+    app.scope(async || disk.put("photos/strip.png", photo(4000, 10)).await.unwrap())
+        .await;
+
+    // 40,000 pixels in and 4,000 out, but 16 million between the resize's two passes.
+    let url = url(
+        &app,
+        "photos/strip.png",
+        Transform::new().width(1).height(4000).fit(Fit::Resize),
+    )
+    .await;
+    app.get(&url).await.assert_status(422);
 }
 
 #[laravel::test]
@@ -245,6 +297,20 @@ async fn image_clear_deletes_cached_images() {
     let left = cached_files(&app, &disk).await;
     assert_eq!(left.len(), 1);
     assert!(left[0].contains("photos/dune.png/"), "{left:?}");
+
+    // A path that could name more than one source's images is refused.
+    for path in [
+        "",
+        ".",
+        "..",
+        "photos/",
+        "/photos/dune.png",
+        "photos/./dune.png",
+        "photos//dune.png",
+    ] {
+        app.command_args(["image:clear", path]).await.assert_failed();
+    }
+    assert_eq!(cached_files(&app, &disk).await.len(), 1);
 
     app.command("image:clear").await.assert_successful();
     assert_eq!(cached_files(&app, &disk).await, Vec::<String>::new());

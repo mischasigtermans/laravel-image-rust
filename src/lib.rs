@@ -25,6 +25,8 @@ mod transform;
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+use std::fmt;
+
 use laravel::config::{Config, Env, Section};
 use laravel::container::{Container, Registrar};
 use laravel::context::Context;
@@ -49,7 +51,9 @@ pub use crate::transform::{Fit, Transform};
 ///     ..ImageConfig::default()
 /// };
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Section)]
+///
+/// Its `Debug` output hides the signing key.
+#[derive(Clone, PartialEq, Eq, Section)]
 pub struct ImageConfig {
     /// The most pixels an image may have. A larger one is refused from its header, before it's
     /// decoded, and so is a result that would be larger.
@@ -58,8 +62,8 @@ pub struct ImageConfig {
     /// The quality from 1 to 100 for lossy formats, when the URL doesn't set `q`.
     #[env("IMAGE_QUALITY", default = 80)]
     pub quality: u8,
-    /// The format the route encodes to when the URL doesn't set `fm`. `None` keeps the source
-    /// file's format.
+    /// The format the route encodes to when the URL doesn't set `fm`. `None` uses the format the
+    /// path's extension names, or JPEG.
     #[env("IMAGE_FORMAT")]
     pub format: Option<Format>,
     /// The key image URLs are signed with. `None` uses `APP_KEY`.
@@ -80,10 +84,32 @@ pub struct ImageConfig {
     /// Seconds browsers and CDNs may keep a result, in `Cache-Control`.
     #[env("IMAGE_MAX_AGE", default = 31_536_000)]
     pub max_age: u32,
+    /// Whether only the browser may keep a result, with `Cache-Control: private`, and not a CDN
+    /// or other shared cache. Turn it on when the route is behind auth middleware.
+    #[env("IMAGE_PRIVATE", default = false)]
+    pub private: bool,
     /// The URI prefix the route is served at. An empty string, set in `with_config`, registers no
     /// route, for an application that mounts [`show`] itself.
     #[env("IMAGE_ROUTE", default = "/img")]
     pub route: String,
+}
+
+impl fmt::Debug for ImageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageConfig")
+            .field("max_pixels", &self.max_pixels)
+            .field("quality", &self.quality)
+            .field("format", &self.format)
+            .field("sign_key", &self.sign_key.as_ref().map(|_| "[redacted]"))
+            .field("source_disk", &self.source_disk)
+            .field("cache_disk", &self.cache_disk)
+            .field("cache_path", &self.cache_path)
+            .field("max_dimension", &self.max_dimension)
+            .field("max_age", &self.max_age)
+            .field("private", &self.private)
+            .field("route", &self.route)
+            .finish()
+    }
 }
 
 impl ImageConfig {
@@ -136,6 +162,13 @@ pub enum Error {
         height: u32,
         /// The limit.
         max_pixels: u64,
+    },
+    /// The source file is larger than the route reads.
+    #[error("the file is over the limit of {max_size} bytes")]
+    #[status(422)]
+    FileTooLarge {
+        /// The limit in bytes.
+        max_size: u64,
     },
     /// The bytes are in a format this crate doesn't read or write.
     #[error("unsupported image format: {0}")]

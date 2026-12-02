@@ -1,15 +1,16 @@
 //! The image route, its signed URLs, and [`ImageResponse`].
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::UNIX_EPOCH;
 
 use laravel::axum::body::Body;
 use laravel::http::{HeaderValue, IntoResponse, Request, Response, StatusCode, header};
 use laravel::routing::Params;
-use laravel::storage::{self, Disk, InvalidPath, NotFound};
+use laravel::storage::{self, Disk, InvalidPath, NotFound, TooLarge};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::image::{Format, Image};
 use crate::transform::{Transform, constant_time_eq, sign};
@@ -37,6 +38,7 @@ pub struct ImageResponse {
     format: Format,
     etag: Option<String>,
     max_age: Option<u32>,
+    private: bool,
 }
 
 impl ImageResponse {
@@ -48,6 +50,7 @@ impl ImageResponse {
             format,
             etag: None,
             max_age: None,
+            private: false,
         }
     }
 
@@ -75,6 +78,11 @@ impl ImageResponse {
         self.etag = Some(etag);
         self
     }
+
+    fn private(mut self, private: bool) -> Self {
+        self.private = private;
+        self
+    }
 }
 
 impl IntoResponse for ImageResponse {
@@ -86,7 +94,7 @@ impl IntoResponse for ImageResponse {
             .header(header::ETAG, format!("\"{etag}\""))
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
         if let Some(seconds) = self.max_age {
-            response = response.header(header::CACHE_CONTROL, format!("public, max-age={seconds}"));
+            response = response.header(header::CACHE_CONTROL, cache_control(seconds, self.private));
         }
 
         Response::from_http(response.body(Body::from(self.bytes)).expect("the headers are valid"))
@@ -101,9 +109,10 @@ impl IntoResponse for ImageResponse {
 /// handler on a URI that ends in `{*path}`.
 ///
 /// It answers `400` for an unknown or invalid parameter, `403` for a missing or wrong
-/// signature, `404` for a missing file, and `422` for a file that isn't an image or is over
-/// `IMAGE_MAX_PIXELS`. The result is cached on `IMAGE_CACHE_DISK`, and a request with a
-/// matching `If-None-Match` gets a `304`.
+/// signature, `404` for a missing file, and `422` for a file that isn't an image, is over 64 MiB,
+/// or is over `IMAGE_MAX_PIXELS` or would need more to resize. The result is cached on
+/// `IMAGE_CACHE_DISK`, and a request with a matching `If-None-Match`, or `*`, gets a `304`.
+/// Requests for a result that's being made wait for it instead of making it again.
 ///
 /// # Errors
 ///
@@ -118,36 +127,44 @@ pub async fn show(Params(path): Params<String>, request: Request) -> laravel::Re
     }
     transform.validate(&config)?;
 
-    let source = disk(config.source_disk.as_deref())?;
+    let source_disk = config
+        .source_disk
+        .clone()
+        .unwrap_or_else(|| laravel::config().filesystems.default.clone());
+    let source = storage::disk(&source_disk)?;
     let metadata = source.metadata(&path).await.map_err(not_found)?;
+    if metadata.size > MAX_SOURCE_BYTES {
+        return Err(Error::FileTooLarge {
+            max_size: MAX_SOURCE_BYTES,
+        }
+        .into());
+    }
+    let modified = metadata
+        .last_modified
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
     let format = transform
         .output_format()
         .or(config.format)
         .or_else(|| Format::from_path(&path))
         .unwrap_or(Format::Jpeg);
-
-    // The source's size and time make a new key when the file changes.
-    let modified = metadata
-        .last_modified
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos());
-    let key = hex(&Sha256::digest(format!(
-        "{path}?{}&fm={format}&q={}&size={}&modified={modified}",
-        transform.query(),
-        if format.is_lossy() {
-            transform.output_quality().unwrap_or(config.quality)
-        } else {
-            0
-        },
-        metadata.size,
-    ))[..16]);
+    let quality = transform.output_quality().unwrap_or(config.quality);
+    let key = cache_key(
+        &source_disk,
+        &path,
+        &transform,
+        format,
+        quality,
+        config.max_pixels,
+        (metadata.size, modified),
+    );
 
     if fresh(&request, &key) {
         let mut response = Response::new(Body::empty()).with_status(StatusCode::NOT_MODIFIED);
         response.headers_mut().insert(header::ETAG, etag_header(&key));
         response
             .headers_mut()
-            .insert(header::CACHE_CONTROL, cache_control(config.max_age));
+            .insert(header::CACHE_CONTROL, cache_control(config.max_age, config.private));
         return Ok(response);
     }
 
@@ -158,29 +175,43 @@ pub async fn show(Params(path): Params<String>, request: Request) -> laravel::Re
         path.trim_start_matches('/'),
         format.extension()
     );
-
-    let max_age = config.max_age;
-    let bytes = match cache.get_with_limit(&cache_file, MAX_SOURCE_BYTES).await {
-        Ok(bytes) => bytes.to_vec(),
-        // The work runs in a task of its own, holding its CPU slot until the result is cached, so
-        // a client that disconnects can't free the slot early or throw the result away.
-        Err(error) if error.is::<NotFound>() => {
-            laravel::task::spawn(async move {
-                let bytes = generate(&source, &path, transform, format, &config).await?;
-                if let Err(error) = cache.put(&cache_file, bytes.as_slice()).await {
-                    laravel::report(error);
-                }
-                Ok::<_, laravel::Error>(bytes)
-            })
-            .await??
-        }
-        Err(error) => return Err(error),
+    let respond = |bytes| {
+        ImageResponse::new(bytes, format)
+            .with_etag(key.clone())
+            .max_age(config.max_age)
+            .private(config.private)
+            .into_response()
     };
 
-    Ok(ImageResponse::new(bytes, format)
-        .with_etag(key)
-        .max_age(max_age)
-        .into_response())
+    let max_cached = max_cached_bytes(config.max_pixels);
+    if let Some(bytes) = read_cache(&cache, &cache_file, max_cached).await? {
+        return Ok(respond(bytes));
+    }
+
+    // One request makes the image while the others for it wait, then read it from the cache.
+    let making = in_flight(&cache_file).lock_owned().await;
+    if let Some(bytes) = read_cache(&cache, &cache_file, max_cached).await? {
+        return Ok(respond(bytes));
+    }
+
+    // The CPU slot is taken before the task starts, so a full queue holds no tasks. The task holds
+    // the slot and the lock until the result is cached, so a client that disconnects can't free
+    // them early or throw the result away.
+    let permit = permit().await;
+    let max_pixels = config.max_pixels;
+    let bytes = laravel::task::spawn(async move {
+        let bytes = generate(&source, &path, transform, format, quality, max_pixels).await?;
+        if bytes.len() as u64 <= max_cached
+            && let Err(error) = cache.put(&cache_file, bytes.as_slice()).await
+        {
+            laravel::report(error);
+        }
+        drop((permit, making));
+        Ok::<_, laravel::Error>(bytes)
+    })
+    .await??;
+
+    Ok(respond(bytes))
 }
 
 /// The signed URL of the image route for the image at `path` on `IMAGE_SOURCE_DISK`.
@@ -219,34 +250,26 @@ pub fn url(path: &str, transform: Transform) -> laravel::Result<String> {
     })
 }
 
-/// Reads, transforms and encodes the image, on the blocking pool, a few at a time.
+/// Reads, transforms and encodes the image on the blocking pool.
 async fn generate(
     source: &Disk,
     path: &str,
     transform: Transform,
     format: Format,
-    config: &ImageConfig,
+    quality: u8,
+    max_pixels: u64,
 ) -> laravel::Result<Vec<u8>> {
-    // The slot is taken before the source is read, so waiting requests hold no image in memory.
-    let permit = Arc::clone(permits())
-        .acquire_owned()
+    #[cfg(test)]
+    tests::GENERATED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+    let bytes = source
+        .get_with_limit(path, MAX_SOURCE_BYTES)
         .await
-        .expect("the semaphore stays open");
-    let bytes = source.get_with_limit(path, MAX_SOURCE_BYTES).await.map_err(not_found)?;
-    let quality = transform.output_quality().unwrap_or(config.quality);
-    let max_pixels = config.max_pixels;
+        .map_err(|error| source_error(error, MAX_SOURCE_BYTES))?;
 
     let image = laravel::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
-        let _permit = permit;
         let image = Image::read_with_limit(&bytes, max_pixels)?;
-        let (width, height) = transform.output_size(image.size());
-        if u64::from(width) * u64::from(height) > max_pixels {
-            return Err(Error::TooLarge {
-                width,
-                height,
-                max_pixels,
-            });
-        }
+        transform.check_size(image.size(), max_pixels)?;
 
         transform.apply(image).encode(format, quality)
     })
@@ -255,15 +278,76 @@ async fn generate(
     Ok(image)
 }
 
-/// One image at a time per CPU core, so a burst of new sizes can't starve the server.
-fn permits() -> &'static Arc<Semaphore> {
+/// The cache file's name and the `ETag`: a hash of everything the result depends on. The
+/// source's size and time make a new key when the file changes, and the crate's version and the
+/// pixel limit when they change.
+fn cache_key(
+    source_disk: &str,
+    path: &str,
+    transform: &Transform,
+    format: Format,
+    quality: u8,
+    max_pixels: u64,
+    (size, modified): (u64, u128),
+) -> String {
+    let quality = if format.is_lossy() { quality } else { 0 };
+
+    hex(&Sha256::digest(format!(
+        "{}\0{max_pixels}\0{source_disk}\0{path}?{}&fm={format}&q={quality}\0{size}\0{modified}",
+        env!("CARGO_PKG_VERSION"),
+        transform.query(),
+    ))[..16])
+}
+
+/// The largest result the route caches, and reads back from the cache: the largest image's
+/// pixels at 4 bytes each, and room for a colour profile and the format's overhead.
+fn max_cached_bytes(max_pixels: u64) -> u64 {
+    max_pixels.saturating_mul(4).saturating_add(16 * 1024 * 1024)
+}
+
+/// The cached result, or `None` when there's none yet.
+async fn read_cache(cache: &Disk, file: &str, limit: u64) -> laravel::Result<Option<Vec<u8>>> {
+    match cache.get_with_limit(file, limit).await {
+        Ok(bytes) => Ok(Some(bytes.to_vec())),
+        Err(error) if error.is::<NotFound>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The lock of a cache file being made. Requests for the same file share it, so one makes the
+/// image and the others wait for it.
+fn in_flight(file: &str) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+
+    let mut locks = LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(lock) = locks.get(file).and_then(Weak::upgrade) {
+        return lock;
+    }
+
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(AsyncMutex::new(()));
+    locks.insert(file.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+/// A slot to make an image in. There's one per CPU core, so a burst of new sizes can't starve
+/// the server.
+async fn permit() -> OwnedSemaphorePermit {
     static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-    PERMITS.get_or_init(|| {
+    let permits = PERMITS.get_or_init(|| {
         Arc::new(Semaphore::new(
             std::thread::available_parallelism().map_or(4, usize::from),
         ))
-    })
+    });
+
+    Arc::clone(permits)
+        .acquire_owned()
+        .await
+        .expect("the semaphore stays open")
 }
 
 fn signing_key(config: &ImageConfig) -> Result<Vec<u8>, Error> {
@@ -283,6 +367,15 @@ pub(crate) fn disk(name: Option<&str>) -> laravel::Result<Disk> {
     }
 }
 
+/// A missing source is a `404`, and one over the size limit a `422`.
+fn source_error(error: laravel::Error, max_size: u64) -> laravel::Error {
+    if error.is::<TooLarge>() {
+        Error::FileTooLarge { max_size }.into()
+    } else {
+        not_found(error)
+    }
+}
+
 fn not_found(error: laravel::Error) -> laravel::Error {
     if error.is::<NotFound>() || error.is::<InvalidPath>() {
         laravel::abort(404)
@@ -293,9 +386,14 @@ fn not_found(error: laravel::Error) -> laravel::Error {
 
 fn fresh(request: &Request, key: &str) -> bool {
     request.header(header::IF_NONE_MATCH).is_some_and(|value| {
-        value
-            .split(',')
-            .any(|tag| tag.trim().trim_start_matches("W/").trim_matches('"') == key)
+        value.split(',').map(str::trim).any(|tag| {
+            tag == "*"
+                || tag
+                    .trim_start_matches("W/")
+                    .strip_prefix('"')
+                    .and_then(|tag| tag.strip_suffix('"'))
+                    == Some(key)
+        })
     })
 }
 
@@ -303,8 +401,9 @@ fn etag_header(key: &str) -> HeaderValue {
     HeaderValue::from_str(&format!("\"{key}\"")).expect("hex is a valid header")
 }
 
-fn cache_control(max_age: u32) -> HeaderValue {
-    HeaderValue::from_str(&format!("public, max-age={max_age}")).expect("a number is a valid header")
+fn cache_control(max_age: u32, private: bool) -> HeaderValue {
+    let visibility = if private { "private" } else { "public" };
+    HeaderValue::from_str(&format!("{visibility}, max-age={max_age}")).expect("a number is a valid header")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -314,4 +413,88 @@ fn hex(bytes: &[u8]) -> String {
             let _ = write!(hex, "{byte:02x}");
             hex
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use laravel::stream::{self, StreamExt};
+    use laravel::testing::prelude::*;
+
+    use super::*;
+    use crate::ImageServiceProvider;
+
+    /// How many times the route has started making an image.
+    pub(super) static GENERATED: AtomicUsize = AtomicUsize::new(0);
+
+    #[laravel::test]
+    async fn a_burst_of_requests_for_a_new_image_makes_it_once() {
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(ImageServiceProvider);
+            })
+            .create();
+        let url = app
+            .scope(async || {
+                let disk = storage::fake("local").unwrap();
+                disk.put("photo.png", Image::create(1500, 1000).to_png().unwrap())
+                    .await
+                    .unwrap();
+                crate::url("photo.png", Transform::new().width(300)).unwrap()
+            })
+            .await;
+
+        let statuses: Vec<u16> = stream::iter(0..12)
+            .map(|_| {
+                let request = app.get(&url);
+                async move { request.await.status().as_u16() }
+            })
+            .buffer_unordered(12)
+            .collect()
+            .await;
+
+        assert_eq!(statuses, [200; 12]);
+        assert_eq!(GENERATED.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_cache_key_changes_with_the_disk_and_the_pixel_limit() {
+        let key = |disk, max_pixels| {
+            cache_key(
+                disk,
+                "photo.png",
+                &Transform::new().width(300),
+                Format::Png,
+                80,
+                max_pixels,
+                (100, 1),
+            )
+        };
+
+        assert_eq!(key("local", 1000), key("local", 1000));
+        assert_ne!(key("local", 1000), key("s3", 1000));
+        assert_ne!(key("local", 1000), key("local", 2000));
+    }
+
+    #[test]
+    fn if_none_match_takes_a_star_weak_tags_and_lists() {
+        let fresh = |value: &str| {
+            let request = Request::from_http(
+                laravel::axum::http::Request::builder()
+                    .header(header::IF_NONE_MATCH, value)
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            fresh(&request, "abc")
+        };
+
+        assert!(fresh("\"abc\""));
+        assert!(fresh("W/\"abc\""));
+        assert!(fresh("\"x\", W/\"abc\""));
+        assert!(fresh("*"));
+        assert!(!fresh("\"abcd\""));
+        assert!(!fresh("abc"));
+    }
 }

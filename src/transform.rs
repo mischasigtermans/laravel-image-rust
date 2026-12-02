@@ -6,7 +6,7 @@ use std::str::FromStr;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use crate::image::{Format, Image, scaled_size};
+use crate::image::{Format, Image, pixels, resize_working_size, scaled_size};
 use crate::{Error, ImageConfig};
 
 /// How [`Transform`] fits an image to its width and height: the `fit` URL parameter.
@@ -105,8 +105,8 @@ impl Transform {
         self
     }
 
-    /// The output format: `fm`. Without it, the route uses `IMAGE_FORMAT`, or the source file's
-    /// format.
+    /// The output format: `fm`. Without it, the route uses `IMAGE_FORMAT`, then the format the
+    /// path's extension names, then JPEG.
     #[must_use]
     pub fn format(mut self, format: Format) -> Self {
         self.format = Some(format);
@@ -225,6 +225,23 @@ impl Transform {
         Ok(())
     }
 
+    /// Refuses a result over `max_pixels`, and a resize whose working image between its two
+    /// passes would be, such as a wide image stretched tall and narrow.
+    pub(crate) fn check_size(&self, source: (u32, u32), max_pixels: u64) -> Result<(), Error> {
+        let output = self.output_size(source);
+        for (width, height) in [output, resize_working_size(source, output)] {
+            if pixels((width, height)) > max_pixels {
+                return Err(Error::TooLarge {
+                    width,
+                    height,
+                    max_pixels,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
     pub(crate) fn output_format(&self) -> Option<Format> {
         self.format
     }
@@ -295,4 +312,28 @@ pub(crate) fn sign(key: &[u8], path: &str, transform: &Transform) -> String {
 /// Compares in time that depends on the length only, not on where the bytes differ.
 pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && left.iter().zip(right).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resize_is_refused_when_its_working_image_is_over_the_limit() {
+        // 40,000 pixels in and 4,000 out, but 160,000 between the passes.
+        let stretch = Transform::new().width(1).height(4000).fit(Fit::Resize);
+        assert_eq!(
+            stretch.check_size((4000, 10), 50_000),
+            Err(Error::TooLarge {
+                width: 4000,
+                height: 4000,
+                max_pixels: 50_000
+            })
+        );
+        assert_eq!(stretch.check_size((4000, 10), 16_000_000), Ok(()));
+
+        // A plain thumbnail stays well within it.
+        let thumbnail = Transform::new().width(400).height(300).fit(Fit::Cover);
+        assert_eq!(thumbnail.check_size((7750, 5160), 40_000_000), Ok(()));
+    }
 }

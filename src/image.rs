@@ -27,6 +27,12 @@ pub const DEFAULT_MAX_PIXELS: u64 = 40_000_000;
 /// request's time.
 const AVIF_SPEED: u8 = 8;
 
+/// What a decoder may allocate besides the pixels, such as an ICC profile: 16 MiB.
+const DECODER_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest ICC profile or EXIF chunk a WebP may have and still be read: 4 MiB.
+const MAX_WEBP_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+
 /// A format an [`Image`] encodes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -169,11 +175,13 @@ impl Image {
     ///
     /// The image is refused before it's decoded when its header claims more pixels than the
     /// application's `IMAGE_MAX_PIXELS`, or [`DEFAULT_MAX_PIXELS`] outside an application. A GIF
-    /// keeps its first frame.
+    /// keeps its first frame. A WebP whose ICC profile or EXIF is over 4 MiB is read without
+    /// them, so it keeps neither its colour profile nor its orientation.
     ///
     /// # Errors
     ///
-    /// Fails when the bytes aren't an image in a format it reads, or the image is too large.
+    /// Fails when the bytes aren't an image in a format it reads, the image is too large, or a
+    /// WebP's ICC profile or EXIF claims more bytes than the file holds.
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
         Self::read_with_limit(bytes, crate::max_pixels())
     }
@@ -182,19 +190,32 @@ impl Image {
     ///
     /// # Errors
     ///
-    /// Fails when the bytes aren't an image in a format it reads, or the image has more than
-    /// `max_pixels` pixels.
+    /// Fails when the bytes aren't an image in a format it reads, the image has more than
+    /// `max_pixels` pixels, or a WebP's ICC profile or EXIF claims more bytes than the file holds.
     pub fn read_with_limit(bytes: &[u8], max_pixels: u64) -> Result<Self, Error> {
-        let mut reader = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|error| Error::Decode(error.to_string()))?;
-        let format = reader
-            .format()
-            .ok_or_else(|| Error::UnsupportedFormat("unknown".to_owned()))?;
+        // Only these decoders run, whatever other `image` features the application turns on.
+        let format = match image::guess_format(bytes) {
+            Ok(
+                format @ (ImageFormat::Jpeg
+                | ImageFormat::Png
+                | ImageFormat::Gif
+                | ImageFormat::WebP
+                | ImageFormat::Bmp),
+            ) => format,
+            Ok(format) => {
+                return Err(Error::UnsupportedFormat(
+                    format.extensions_str().first().unwrap_or(&"unknown").to_string(),
+                ));
+            }
+            Err(_) => return Err(Error::UnsupportedFormat("unknown".to_owned())),
+        };
+        let read_metadata = format != ImageFormat::WebP || webp_metadata_fits(bytes)?;
 
-        // A backstop for decoders whose header doesn't tell the whole story.
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        // A backstop for decoders whose header doesn't tell the whole story: room for the largest
+        // allowed image at 16-bit RGBA, and a little for what the decoder keeps besides.
         let mut limits = Limits::default();
-        limits.max_alloc = Some(max_pixels.saturating_mul(8).max(512 * 1024 * 1024));
+        limits.max_alloc = Some(max_pixels.saturating_mul(8).saturating_add(DECODER_OVERHEAD_BYTES));
         reader.limits(limits);
 
         let mut decoder = reader.into_decoder().map_err(decode_error)?;
@@ -209,12 +230,18 @@ impl Image {
             });
         }
 
-        let icc_profile = decoder
-            .icc_profile()
-            .ok()
-            .flatten()
-            .filter(|profile| is_rgb_profile(profile));
-        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let (icc_profile, orientation) = if read_metadata {
+            (
+                decoder
+                    .icc_profile()
+                    .ok()
+                    .flatten()
+                    .filter(|profile| is_rgb_profile(profile)),
+                decoder.orientation().unwrap_or(Orientation::NoTransforms),
+            )
+        } else {
+            (None, Orientation::NoTransforms)
+        };
         let mut pixels = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
         pixels.apply_orientation(orientation);
 
@@ -416,10 +443,20 @@ impl Image {
         self
     }
 
-    /// Raises the contrast by `level` percent, or lowers it when negative.
+    /// Raises the contrast by `level` percent, or lowers it when negative. Transparency stays as
+    /// it is.
     #[must_use]
     pub fn contrast(mut self, level: f32) -> Self {
+        let alpha: Option<Vec<u8>> = self
+            .pixels
+            .as_rgba8()
+            .map(|pixels| pixels.pixels().map(|pixel| pixel[3]).collect());
         self.pixels = self.pixels.adjust_contrast(level);
+        if let (Some(alpha), DynamicImage::ImageRgba8(pixels)) = (alpha, &mut self.pixels) {
+            for (pixel, alpha) in pixels.pixels_mut().zip(alpha) {
+                pixel[3] = alpha;
+            }
+        }
         self
     }
 
@@ -592,12 +629,12 @@ impl Position {
     /// Moves a position in from the edges it's anchored to.
     fn inward(self, x: i64, y: i64, offset_x: i64, offset_y: i64) -> (i64, i64) {
         let x = match self {
-            Self::TopRight | Self::Right | Self::BottomRight => x - offset_x,
-            _ => x + offset_x,
+            Self::TopRight | Self::Right | Self::BottomRight => x.saturating_sub(offset_x),
+            _ => x.saturating_add(offset_x),
         };
         let y = match self {
-            Self::BottomLeft | Self::Bottom | Self::BottomRight => y - offset_y,
-            _ => y + offset_y,
+            Self::BottomLeft | Self::Bottom | Self::BottomRight => y.saturating_sub(offset_y),
+            _ => y.saturating_add(offset_y),
         };
 
         (x, y)
@@ -619,6 +656,23 @@ pub(crate) fn scaled_size(source: (u32, u32), width: Option<u32>, height: Option
     (side(source_width * ratio), side(source_height * ratio))
 }
 
+/// The size of the image a resize from `source` to `target` works through between its two
+/// passes. One pass runs at the source's width and the target's height, and the other the other
+/// way round, so the larger of the two is taken.
+pub(crate) fn resize_working_size(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+    let source_width_first = (source.0, target.1);
+    let target_width_first = (target.0, source.1);
+    if pixels(source_width_first) >= pixels(target_width_first) {
+        source_width_first
+    } else {
+        target_width_first
+    }
+}
+
+pub(crate) fn pixels((width, height): (u32, u32)) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn side(length: f64) -> u32 {
     length.round().clamp(1.0, f64::from(u32::MAX)) as u32
@@ -637,6 +691,35 @@ fn normalize(pixels: DynamicImage) -> DynamicImage {
 /// pixels this crate writes.
 fn is_rgb_profile(profile: &[u8]) -> bool {
     profile.get(16..20) == Some(b"RGB ")
+}
+
+/// Whether a WebP's ICC profile and EXIF are small enough to read. The decoder allocates what a
+/// chunk's header claims before it reads the chunk, so a chunk that claims more bytes than the
+/// file holds is refused here.
+fn webp_metadata_fits(bytes: &[u8]) -> Result<bool, Error> {
+    let length = bytes.len() as u64;
+    let mut fits = true;
+    // Chunks start after `RIFF`, the file's size and `WEBP`.
+    let mut position: u64 = 12;
+
+    while let Some(header) = usize::try_from(position)
+        .ok()
+        .and_then(|start| bytes.get(start..start.checked_add(8)?))
+    {
+        let size = u64::from(u32::from_le_bytes([header[4], header[5], header[6], header[7]]));
+        if matches!(&header[..4], b"ICCP" | b"EXIF") {
+            if size > length - position - 8 {
+                return Err(Error::Decode(format!(
+                    "the WebP's {} chunk claims more bytes than the file holds",
+                    String::from_utf8_lossy(&header[..4])
+                )));
+            }
+            fits &= size <= MAX_WEBP_METADATA_BYTES;
+        }
+        position += 8 + size + (size & 1);
+    }
+
+    Ok(fits)
 }
 
 fn decode_error(error: ImageError) -> Error {

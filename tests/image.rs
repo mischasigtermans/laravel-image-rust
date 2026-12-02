@@ -400,6 +400,75 @@ fn config_validation_keeps_the_cache_below_the_disk_root() {
     }
 }
 
+/// A 2 by 2 WebP in the extended format, with an ICC profile chunk that claims `icc_size`
+/// bytes but holds 4.
+fn webp_with_icc_chunk(icc_size: u32) -> Vec<u8> {
+    let simple = encode(
+        &image::DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, Rgb([10, 20, 30]))),
+        ImageFormat::WebP,
+    );
+    assert_eq!(&simple[12..16], b"VP8L");
+
+    let mut chunks = Vec::new();
+    chunks.extend_from_slice(b"VP8X");
+    chunks.extend_from_slice(&10u32.to_le_bytes());
+    // The ICC flag, three reserved bytes, then the width and height less one, in 3 bytes each.
+    chunks.extend_from_slice(&[0x20, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+    chunks.extend_from_slice(&simple[12..]);
+    chunks.extend_from_slice(b"ICCP");
+    chunks.extend_from_slice(&icc_size.to_le_bytes());
+    chunks.extend_from_slice(&[0; 4]);
+
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&u32::try_from(chunks.len() + 4).unwrap().to_le_bytes());
+    bytes.extend_from_slice(b"WEBP");
+    bytes.extend_from_slice(&chunks);
+    bytes
+}
+
+#[test]
+fn a_webp_whose_metadata_claims_more_than_the_file_holds_is_refused() {
+    assert_eq!(size(&Image::read(&webp_with_icc_chunk(4)).unwrap()), (2, 2));
+
+    // The decoder would allocate the 4 GiB the chunk claims before finding it isn't there.
+    let error = Image::read(&webp_with_icc_chunk(0xFFFF_FFF0)).unwrap_err();
+    assert!(
+        matches!(error, Error::Decode(ref message) if message.contains("ICCP")),
+        "{error}"
+    );
+}
+
+#[test]
+fn contrast_keeps_transparency() {
+    let image = Image::create(1, 1).contrast(-100.0);
+
+    assert_eq!(decode(&image.to_png().unwrap()).to_rgba8().get_pixel(0, 0)[3], 0);
+}
+
+#[test]
+fn place_takes_any_offset() {
+    let mark = Image::create(2, 2);
+
+    for (position, offset) in [(Position::TopRight, i64::MIN), (Position::TopLeft, i64::MAX)] {
+        assert_eq!(
+            size(&landscape().place(&mark, position, offset, offset, 100)),
+            (400, 200)
+        );
+    }
+}
+
+#[test]
+fn config_debug_hides_the_signing_key() {
+    let config = laravel_image::ImageConfig {
+        sign_key: Some("very-secret-key".to_owned()),
+        ..laravel_image::ImageConfig::default()
+    };
+
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("very-secret-key"), "{debug}");
+    assert!(debug.contains("sign_key: Some(\"[redacted]\")"), "{debug}");
+}
+
 #[test]
 #[ignore = "a timing note, not a check: cargo test --release -- --ignored --nocapture"]
 fn timing() {
