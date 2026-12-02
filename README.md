@@ -5,7 +5,7 @@
 
 Fast image resizing, cropping and encoding for [Laravel for Rust](https://laravel.com/rust). Read a JPEG, PNG, GIF, WebP or BMP, resize it with SIMD, and write JPEG, PNG, WebP, AVIF or GIF. A signed URL route resizes images from a disk on request and caches the result.
 
-Everything is pure Rust by default, so it builds on Linux, macOS and Windows without system libraries.
+The image codecs are pure Rust by default, so they need no system image libraries.
 
 ## Installation
 
@@ -47,6 +47,8 @@ let marked = image.place(&logo, Position::BottomRight, 16, 16, 70).to_png()?;
 
 `Image::open(path)` reads a file. `width()` and `height()` give the size.
 
+Only reading checks its input. `open` reads the whole file into memory, `create` makes an image of any size, and the operations make results of the sizes they're given. For files or sizes from users, read with `Image::read_with_limit(bytes, max_pixels)` or `Image::open_with_limit(path, max_bytes, max_pixels)`, and check sizes with `Transform::validate`.
+
 ### Sizes
 
 | Method | Result |
@@ -62,7 +64,7 @@ let marked = image.place(&logo, Position::BottomRight, 16, 16, 70).to_png()?;
 
 ### Changes
 
-`rotate(degrees)` turns clockwise by quarter turns. `flip_horizontal()` and `flip_vertical()` mirror. `blur(sigma)`, `sharpen(sigma)`, `greyscale()`, `brightness(level)` and `contrast(level)` adjust the pixels, and leave transparency as it is. `place(image, position, x, y, opacity)` draws another image on top, such as a watermark.
+`rotate(degrees)` turns clockwise by quarter turns. `flip_horizontal()` and `flip_vertical()` mirror. `blur(sigma)`, `sharpen(sigma)`, `greyscale()`, `brightness(level)` and `contrast(level)` adjust the pixels. `greyscale`, `brightness` and `contrast` leave transparency as it is, and `blur` softens the edges of transparent areas too. `place(image, position, x, y, opacity)` draws another image on top, such as a watermark.
 
 ### Orientation
 
@@ -115,20 +117,20 @@ async fn show_beach() -> laravel::Result<String> {
 }
 ```
 
-The first request makes the image and stores it on the cache disk. Requests that arrive while it's being made wait for it, and later requests read it from there. The cache key holds the source disk, the file's size and modified time, the crate's version and `IMAGE_MAX_PIXELS`, so a changed file or config gets new results. Responses carry `Cache-Control: public, max-age=31536000` and an `ETag`, and a browser that has the image gets a `304`. `If-None-Match` takes a list, weak tags and `*`.
+The first request makes the image and stores it on the cache disk. Requests that arrive while it's being made wait for it, and later requests read it from there. The cache key holds the source disk, the file's size and modified time, the crate's version and `IMAGE_MAX_PIXELS`, so a changed file or config gets new results. The quality is left out of the key for PNG, GIF and lossless WebP, since it changes nothing there. Responses carry `Cache-Control: public, max-age=31536000` and a weak `ETag` made from the same key, and a browser that has the image gets a `304`. `If-None-Match` takes a list, weak tags and `*`, and a `304` only comes once the result is cached or made.
 
 When the route is behind auth middleware, set `IMAGE_PRIVATE=true`. Responses then carry `Cache-Control: private`, so a CDN or other shared cache won't keep them and hand them to someone else.
 
-Browsers and CDNs keep a URL for a year. To replace an image they've already seen, store it under a new path, such as `photos/beach-v2.jpg`.
+Browsers and CDNs keep a URL for a year. To replace an image they've already seen, store it under a new path, such as `photos/beach-v2.jpg`. A new path is also the only way to replace a source with a file of the same size and modified time, since the cache key and the `ETag` wouldn't change. Versioned paths are the safe habit.
 
-Results stay on the cache disk until you delete them. When a source changes, its old results stay too. Clear them with the `image:clear` command, for every image or for one source:
+Results stay on the cache disk until you delete them. When a source changes, its old results stay too. Clear them with the `image:clear` command, for every image, or for a source path or folder and everything below it:
 
 ```sh
 laravel image:clear
 laravel image:clear photos/beach.jpg
 ```
 
-The path must name one source, so a path that's empty or has an empty, `.` or `..` part is refused.
+`laravel image:clear photos` clears the results of every source in `photos`. A path that's empty or has an empty, `.` or `..` part is refused. The cache directory holds folders named after source paths, so keep `IMAGE_CACHE_PATH` somewhere uploaders can't write to.
 
 To mount the route yourself, such as behind your own middleware, set the route to an empty string in `with_config` and register `laravel_image::show` on a URI that ends in `{*path}`:
 
@@ -159,15 +161,15 @@ Set any of these in `.env`:
 | `IMAGE_PRIVATE` | `false` | Send `Cache-Control: private` instead of `public` |
 | `IMAGE_ROUTE` | `/img` | Where the route is served |
 
-Or change them in `with_config` with `config.section_mut::<ImageConfig>()`. The application won't start with a config that can't work, such as a quality of 0, a route without a leading `/`, a cache path at the disk's root, or no key to sign URLs with.
+Or change them in `with_config` with `config.section_mut::<ImageConfig>()`. The application won't start with a config that can't work, such as a quality of 0, a route without a leading `/`, or a cache path at the disk's root. With the route registered, it also won't start without a key to sign URLs with.
 
 ## Security
 
-**Signed URLs.** Every route URL needs a valid signature, an HMAC-SHA256 of the path and the parameters. Without it, anyone could ask for thousands of sizes of every image and fill your disk and CPU. The signature covers the parameters in one fixed order, so the same image never caches twice. Unknown or repeated parameters get a `400`, so no one can make new cache entries by adding `&x=1`.
+**Signed URLs.** Every route URL needs a valid signature, an HMAC-SHA256 of the path and the parameters. Without it, anyone could ask for thousands of sizes of every image and fill your disk and CPU. The signature covers the parameters in one fixed order, so the same parameters in another order sign and cache the same. The route checks it with the HMAC in constant time. Unknown or repeated parameters get a `400`, so no one can make new cache entries by adding `&x=1`.
 
-**Pixel limit.** A small file can claim to be 100,000 by 100,000 pixels and take gigabytes to decode. `read` checks the size in the header first, and refuses anything over `IMAGE_MAX_PIXELS` before it decodes a pixel. What a decoder may allocate follows the limit too. The route also refuses a result over the limit, a resize whose working image between its two passes would be over it, such as a wide image stretched tall and narrow, and a source file over 64 MiB.
+**Pixel limit.** A small file can claim to be 100,000 by 100,000 pixels and take gigabytes to decode. `read` checks the size in the header first, and refuses anything over `IMAGE_MAX_PIXELS` before it decodes a pixel. The route also refuses a result over the limit, a resize whose working image between its two passes would be over it, such as a wide image stretched tall and narrow, a resize whose filter tables would take more than 4 bytes a pixel of it, such as a long thin image shrunk along its length, and a source file over 64 MiB. `cover` is measured on the part it crops, and `contain` on the image inside its padding.
 
-**Decoders.** `read` looks at the file's first bytes, and runs only the JPEG, PNG, GIF, WebP and BMP decoders, whatever other `image` features your application turns on. A WebP whose ICC profile or EXIF claims more bytes than the file holds is refused, and one whose ICC profile or EXIF is over 4 MiB is read without them.
+**Decoders.** `read` looks at the file's first bytes, and runs only the JPEG, PNG, GIF, WebP and BMP decoders, whatever other `image` features your application turns on. The pixel limit also caps what a decoder may allocate for the pixels, with 16 MiB more for the rest. Before the WebP decoder runs, `read` refuses an animated WebP, a frame whose size differs from the canvas, and an ICC profile or EXIF that claims more bytes than the file holds. A WebP whose ICC profile or EXIF is over 4 MiB is read without them.
 
 **CPU.** The route makes as many images at once as the server has cores. More requests wait their turn, and many requests for one new image make it once.
 
@@ -179,7 +181,7 @@ Or change them in `with_config` with `config.section_mut::<ImageConfig>()`. The 
 | --- | --- | --- | --- |
 | JPEG | yes | lossy | Transparent pixels go on white |
 | PNG | yes | lossless | |
-| WebP | yes | lossless | Lossy with the `webp-lossy` feature |
+| WebP | still images | lossless | Animated WebP is refused. Lossy writing with the `webp-lossy` feature |
 | AVIF | no | lossy | The smallest files, and the slowest to encode |
 | GIF | first frame | 256 colours | Animations keep their first frame. Writing reduces the colours to 256, so photos lose some |
 | BMP | yes | no | |
@@ -202,7 +204,7 @@ It builds Google's libwebp from source, so it needs a C compiler. With it on, `q
 cargo test
 ```
 
-`tests/image.rs` checks the exact size of every fit on portrait and landscape images, EXIF orientation, transparency in JPEG, the pixel limit on an image that only has a header, and every format. `tests/laravel.rs` runs the route in an application on a fake disk: content type, caching, `304`, private responses, size limits, signatures, unknown parameters, the config and `image:clear`. For a timing note on your machine:
+`tests/image.rs` checks the exact size of every fit on portrait and landscape images, EXIF orientation, transparency in JPEG, the pixel limit on an image that only has a header, and every format. `tests/laravel.rs` runs the route in an application on a fake disk: content type, caching, `304`, private responses, size and pixel limits, signatures, unknown parameters, the config and `image:clear`. For a timing note on your machine:
 
 ```sh
 cargo test --release --test image -- --ignored --nocapture

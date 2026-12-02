@@ -66,6 +66,11 @@ async fn the_route_serves_a_resized_image_and_caches_it() {
     );
 
     let first = app.get(&url).await;
+    assert!(
+        first.header("etag").unwrap().starts_with("W/\""),
+        "{:?}",
+        first.header("etag")
+    );
     first
         .assert_ok()
         .assert_header("content-type", "image/webp")
@@ -95,9 +100,41 @@ async fn the_route_serves_a_resized_image_and_caches_it() {
         .assert_status(304)
         .assert_header("etag", &etag);
     app.get(&url)
-        .header("if-none-match", format!("\"other\", W/{etag}"))
+        .header("if-none-match", format!("\"other\", {etag}"))
         .await
         .assert_status(304);
+    app.get(&url).header("if-none-match", "*").await.assert_status(304);
+}
+
+#[laravel::test]
+async fn if_none_match_star_doesnt_hide_a_failure() {
+    let (app, disk) = app_with_photo(configure()).await;
+    app.scope(async || disk.put("photos/notes.png", "not an image").await.unwrap())
+        .await;
+    let url = url(&app, "photos/notes.png", Transform::new().width(100)).await;
+
+    app.get(&url).header("if-none-match", "*").await.assert_status(422);
+    app.get(&url).await.assert_status(422);
+}
+
+#[laravel::test]
+async fn cover_and_contain_within_the_pixel_limit_are_served() {
+    let (app, disk) = app_with_photo(configure().with_envs([("IMAGE_MAX_PIXELS", "2000")])).await;
+    app.scope(async || disk.put("photos/wide.png", photo(100, 10)).await.unwrap())
+        .await;
+
+    for fit in [Fit::Cover, Fit::Contain] {
+        let url = url(&app, "photos/wide.png", Transform::new().width(10).height(100).fit(fit)).await;
+        app.get(&url).await.assert_ok();
+    }
+
+    let files = cached_files(&app, &disk).await;
+    assert_eq!(files.len(), 2, "{files:?}");
+    for file in files {
+        let cached = app.scope(async || disk.get(&file).await.unwrap()).await;
+        let decoded = image::load_from_memory(&cached).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (10, 100), "{file}");
+    }
 }
 
 #[laravel::test]

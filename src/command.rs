@@ -2,7 +2,7 @@ use laravel::console::{Console, command};
 
 use crate::{Error, ImageConfig};
 
-/// Delete cached images: every one, or those made from one source image.
+/// Delete cached images: every one, or those made from a source path or folder.
 ///
 /// # Errors
 ///
@@ -10,7 +10,8 @@ use crate::{Error, ImageConfig};
 /// delete the directory.
 #[command("image:clear")]
 pub async fn clear(
-    /// Only the images made from this source, such as `photos/beach.jpg`.
+    /// Only the images made from this source path, such as `photos/beach.jpg`, or from every
+    /// source below this folder, such as `photos`.
     path: Option<String>,
     console: &mut Console,
 ) -> laravel::Result<()> {
@@ -33,7 +34,8 @@ pub async fn clear(
     Ok(())
 }
 
-/// The path as it is, when it names one source. Only no path at all clears every image.
+/// The path as it is, when it names a source or a folder of them. Only no path at all clears
+/// every image.
 fn source_path(path: &str) -> Result<&str, Error> {
     if path.split('/').any(|part| matches!(part, "" | "." | "..")) || path.contains('\\') {
         return Err(Error::InvalidParameter(format!(

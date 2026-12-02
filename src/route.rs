@@ -2,18 +2,18 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::UNIX_EPOCH;
 
 use laravel::axum::body::Body;
 use laravel::http::{HeaderValue, IntoResponse, Request, Response, StatusCode, header};
 use laravel::routing::Params;
-use laravel::storage::{self, Disk, InvalidPath, NotFound, TooLarge};
+use laravel::storage::{self, Bytes, Disk, InvalidPath, NotFound, TooLarge};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::image::{Format, Image};
-use crate::transform::{Transform, constant_time_eq, sign};
+use crate::transform::{Transform, sign, verify};
 use crate::{Error, ImageConfig};
 
 /// The largest source file the route reads: 64 MiB.
@@ -34,7 +34,7 @@ const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 /// ```
 #[derive(Clone, Debug)]
 pub struct ImageResponse {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     format: Format,
     etag: Option<String>,
     max_age: Option<u32>,
@@ -45,6 +45,10 @@ impl ImageResponse {
     /// A response with `bytes` encoded in `format`.
     #[must_use]
     pub fn new(bytes: Vec<u8>, format: Format) -> Self {
+        Self::from_bytes(Bytes::from(bytes), format)
+    }
+
+    fn from_bytes(bytes: Bytes, format: Format) -> Self {
         Self {
             bytes,
             format,
@@ -74,8 +78,10 @@ impl ImageResponse {
         self.format
     }
 
-    fn with_etag(mut self, etag: String) -> Self {
-        self.etag = Some(etag);
+    /// A weak `ETag` from `key`, which names the parameters and the source's revision rather
+    /// than the bytes.
+    fn with_weak_etag(mut self, key: &str) -> Self {
+        self.etag = Some(format!("W/\"{key}\""));
         self
     }
 
@@ -87,11 +93,13 @@ impl ImageResponse {
 
 impl IntoResponse for ImageResponse {
     fn into_response(self) -> Response {
-        let etag = self.etag.unwrap_or_else(|| hex(&Sha256::digest(&self.bytes)[..16]));
+        let etag = self
+            .etag
+            .unwrap_or_else(|| format!("\"{}\"", hex(&Sha256::digest(&self.bytes)[..16])));
         let mut response = laravel::axum::http::Response::builder()
             .header(header::CONTENT_TYPE, self.format.mime_type())
             .header(header::CONTENT_LENGTH, self.bytes.len())
-            .header(header::ETAG, format!("\"{etag}\""))
+            .header(header::ETAG, etag)
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
         if let Some(seconds) = self.max_age {
             response = response.header(header::CACHE_CONTROL, cache_control(seconds, self.private));
@@ -111,7 +119,9 @@ impl IntoResponse for ImageResponse {
 /// It answers `400` for an unknown or invalid parameter, `403` for a missing or wrong
 /// signature, `404` for a missing file, and `422` for a file that isn't an image, is over 64 MiB,
 /// or is over `IMAGE_MAX_PIXELS` or would need more to resize. The result is cached on
-/// `IMAGE_CACHE_DISK`, and a request with a matching `If-None-Match`, or `*`, gets a `304`.
+/// `IMAGE_CACHE_DISK`, and a request with a matching `If-None-Match`, or `*`, gets a `304` once
+/// the result is cached or made. The `ETag` is weak: it names the parameters and the source's
+/// revision.
 /// Requests for a result that's being made wait for it instead of making it again.
 ///
 /// # Errors
@@ -121,8 +131,8 @@ pub async fn show(Params(path): Params<String>, request: Request) -> laravel::Re
     let config = laravel::config().section::<ImageConfig>().clone();
 
     let (transform, signature) = Transform::parse(request.uri().query().unwrap_or(""))?;
-    let expected = sign(&signing_key(&config)?, &path, &transform);
-    if !signature.is_some_and(|signature| constant_time_eq(signature.as_bytes(), expected.as_bytes())) {
+    let signing = signing_key(&config)?;
+    if !signature.is_some_and(|signature| verify(&signing, &path, &transform, &signature)) {
         return Err(Error::InvalidSignature.into());
     }
     transform.validate(&config)?;
@@ -159,15 +169,6 @@ pub async fn show(Params(path): Params<String>, request: Request) -> laravel::Re
         (metadata.size, modified),
     );
 
-    if fresh(&request, &key) {
-        let mut response = Response::new(Body::empty()).with_status(StatusCode::NOT_MODIFIED);
-        response.headers_mut().insert(header::ETAG, etag_header(&key));
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, cache_control(config.max_age, config.private));
-        return Ok(response);
-    }
-
     let cache = disk(config.cache_disk.as_deref())?;
     let cache_file = format!(
         "{}/{}/{key}.{}",
@@ -175,13 +176,28 @@ pub async fn show(Params(path): Params<String>, request: Request) -> laravel::Re
         path.trim_start_matches('/'),
         format.extension()
     );
+
+    // A `304` only once the result is known to exist: cached, or made below.
+    let not_modified = fresh(&request, &key);
     let respond = |bytes| {
-        ImageResponse::new(bytes, format)
-            .with_etag(key.clone())
+        if not_modified {
+            let mut response = Response::new(Body::empty()).with_status(StatusCode::NOT_MODIFIED);
+            response.headers_mut().insert(header::ETAG, weak_etag(&key));
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, cache_control(config.max_age, config.private));
+            return response;
+        }
+
+        ImageResponse::from_bytes(bytes, format)
+            .with_weak_etag(&key)
             .max_age(config.max_age)
             .private(config.private)
             .into_response()
     };
+    if not_modified && cache.exists(&cache_file).await? {
+        return Ok(respond(Bytes::new()));
+    }
 
     let max_cached = max_cached_bytes(config.max_pixels);
     if let Some(bytes) = read_cache(&cache, &cache_file, max_cached).await? {
@@ -189,7 +205,8 @@ pub async fn show(Params(path): Params<String>, request: Request) -> laravel::Re
     }
 
     // One request makes the image while the others for it wait, then read it from the cache.
-    let making = in_flight(&cache_file).lock_owned().await;
+    let mut making = InFlight::new(&cache_file);
+    making.wait().await;
     if let Some(bytes) = read_cache(&cache, &cache_file, max_cached).await? {
         return Ok(respond(bytes));
     }
@@ -211,7 +228,7 @@ pub async fn show(Params(path): Params<String>, request: Request) -> laravel::Re
     })
     .await??;
 
-    Ok(respond(bytes))
+    Ok(respond(Bytes::from(bytes)))
 }
 
 /// The signed URL of the image route for the image at `path` on `IMAGE_SOURCE_DISK`.
@@ -290,7 +307,12 @@ fn cache_key(
     max_pixels: u64,
     (size, modified): (u64, u128),
 ) -> String {
-    let quality = if format.is_lossy() { quality } else { 0 };
+    // The quality changes nothing in a lossless format, so it doesn't make a new file.
+    let (quality, transform) = if format.is_lossy() {
+        (quality, *transform)
+    } else {
+        (0, transform.without_quality())
+    };
 
     hex(&Sha256::digest(format!(
         "{}\0{max_pixels}\0{source_disk}\0{path}?{}&fm={format}&q={quality}\0{size}\0{modified}",
@@ -306,31 +328,65 @@ fn max_cached_bytes(max_pixels: u64) -> u64 {
 }
 
 /// The cached result, or `None` when there's none yet.
-async fn read_cache(cache: &Disk, file: &str, limit: u64) -> laravel::Result<Option<Vec<u8>>> {
+async fn read_cache(cache: &Disk, file: &str, limit: u64) -> laravel::Result<Option<Bytes>> {
     match cache.get_with_limit(file, limit).await {
-        Ok(bytes) => Ok(Some(bytes.to_vec())),
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.is::<NotFound>() => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-/// The lock of a cache file being made. Requests for the same file share it, so one makes the
-/// image and the others wait for it.
-fn in_flight(file: &str) -> Arc<AsyncMutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+/// A cache file being made. Requests for the same file share its lock, so one makes the image
+/// and the others wait for it. The last one to let go removes the file from the map.
+struct InFlight {
+    file: String,
+    lock: Option<Arc<AsyncMutex<()>>>,
+    guard: Option<OwnedMutexGuard<()>>,
+}
 
-    let mut locks = LOCKS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some(lock) = locks.get(file).and_then(Weak::upgrade) {
-        return lock;
+impl InFlight {
+    fn new(file: &str) -> Self {
+        let mut locks = in_flight();
+        let lock = locks.get(file).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(AsyncMutex::new(()));
+            locks.insert(file.to_owned(), Arc::downgrade(&lock));
+            lock
+        });
+
+        Self {
+            file: file.to_owned(),
+            lock: Some(lock),
+            guard: None,
+        }
     }
 
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    let lock = Arc::new(AsyncMutex::new(()));
-    locks.insert(file.to_owned(), Arc::downgrade(&lock));
-    lock
+    /// Waits until no other request is making the file.
+    async fn wait(&mut self) {
+        let lock = Arc::clone(self.lock.as_ref().expect("the lock is held until drop"));
+        self.guard = Some(lock.lock_owned().await);
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.guard.take();
+        // Every other holder took its lock under the map's mutex, so none can appear while this
+        // one checks whether it was the last.
+        let mut locks = in_flight();
+        self.lock.take();
+        if locks.get(&self.file).is_some_and(|lock| lock.strong_count() == 0) {
+            locks.remove(&self.file);
+        }
+    }
+}
+
+fn in_flight() -> MutexGuard<'static, HashMap<String, Weak<AsyncMutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+
+    LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A slot to make an image in. There's one per CPU core, so a burst of new sizes can't starve
@@ -397,8 +453,8 @@ fn fresh(request: &Request, key: &str) -> bool {
     })
 }
 
-fn etag_header(key: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!("\"{key}\"")).expect("hex is a valid header")
+fn weak_etag(key: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("W/\"{key}\"")).expect("hex is a valid header")
 }
 
 fn cache_control(max_age: u32, private: bool) -> HeaderValue {
@@ -457,6 +513,8 @@ mod tests {
 
         assert_eq!(statuses, [200; 12]);
         assert_eq!(GENERATED.load(Ordering::SeqCst), 1);
+        // The last request to let go of the file removed it from the map.
+        assert!(in_flight().is_empty(), "{:?}", in_flight().keys().collect::<Vec<_>>());
     }
 
     #[test]
@@ -474,6 +532,18 @@ mod tests {
         };
 
         assert_eq!(key("local", 1000), key("local", 1000));
+        let png = |quality| {
+            cache_key(
+                "local",
+                "photo.png",
+                &Transform::new().quality(quality),
+                Format::Png,
+                quality,
+                1000,
+                (100, 1),
+            )
+        };
+        assert_eq!(png(80), png(90));
         assert_ne!(key("local", 1000), key("s3", 1000));
         assert_ne!(key("local", 1000), key("local", 2000));
     }

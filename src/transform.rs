@@ -6,8 +6,11 @@ use std::str::FromStr;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use crate::image::{Format, Image, pixels, resize_working_size, scaled_size};
+use crate::image::{Format, Image, cover_crop, pixels, resize_cost, scaled_size};
 use crate::{Error, ImageConfig};
+
+/// What a resize's filter tables may take besides 4 bytes a pixel of the limit: 1 MiB.
+const FILTER_TABLE_ALLOWANCE: u64 = 1024 * 1024;
 
 /// How [`Transform`] fits an image to its width and height: the `fit` URL parameter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -130,7 +133,7 @@ impl Transform {
 
     /// The parameters as a query string, always in the same order and without defaults, such as
     /// `w=400&fit=cover&fm=webp`. The signature covers this string, so two URLs with the same
-    /// parameters in another order or encoding sign and cache the same.
+    /// parameters in another order sign and cache the same.
     #[must_use]
     pub fn query(&self) -> String {
         let mut query = String::new();
@@ -225,18 +228,34 @@ impl Transform {
         Ok(())
     }
 
-    /// Refuses a result over `max_pixels`, and a resize whose working image between its two
-    /// passes would be, such as a wide image stretched tall and narrow.
+    /// Refuses a result over `max_pixels`, and a resize that would hold more than that between
+    /// its two passes, such as a wide image stretched tall and narrow, or whose filter tables
+    /// would take more than 4 bytes a pixel of it and 1 MiB, such as a long thin image shrunk
+    /// along its length. Each fit is measured on what it resizes: the cropped part for `cover`,
+    /// and the scaled image inside the padding for `contain`.
     pub(crate) fn check_size(&self, source: (u32, u32), max_pixels: u64) -> Result<(), Error> {
+        let too_large = |(width, height)| Error::TooLarge {
+            width,
+            height,
+            max_pixels,
+        };
         let output = self.output_size(source);
-        for (width, height) in [output, resize_working_size(source, output)] {
-            if pixels((width, height)) > max_pixels {
-                return Err(Error::TooLarge {
-                    width,
-                    height,
-                    max_pixels,
-                });
-            }
+        let whole = (f64::from(source.0), f64::from(source.1));
+        let (crop, resized) = match (self.fit, self.width.is_some() && self.height.is_some()) {
+            (Fit::Cover, true) => (cover_crop(source, output), output),
+            (Fit::Contain, true) => (whole, scaled_size(source, Some(output.0), Some(output.1), true)),
+            _ => (whole, output),
+        };
+
+        if pixels(output) > max_pixels {
+            return Err(too_large(output));
+        }
+        let (working, tables) = resize_cost(source, crop, resized);
+        if pixels(working) > max_pixels {
+            return Err(too_large(working));
+        }
+        if tables > max_pixels.saturating_mul(4).saturating_add(FILTER_TABLE_ALLOWANCE) {
+            return Err(too_large(source));
         }
 
         Ok(())
@@ -248,6 +267,10 @@ impl Transform {
 
     pub(crate) fn output_quality(&self) -> Option<u8> {
         self.quality
+    }
+
+    pub(crate) fn without_quality(self) -> Self {
+        Self { quality: None, ..self }
     }
 
     /// Reads a query string as the route gets it, and returns the parameters and the signature.
@@ -309,9 +332,32 @@ pub(crate) fn sign(key: &[u8], path: &str, transform: &Transform) -> String {
         })
 }
 
-/// Compares in time that depends on the length only, not on where the bytes differ.
-pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+/// Whether `signature` is the one [`sign`] makes: 32 lowercase hex characters, compared by the
+/// HMAC in constant time.
+pub(crate) fn verify(key: &[u8], path: &str, transform: &Transform, signature: &str) -> bool {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let Some(tag) = signature
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[high, low]| Some(digit(high)? << 4 | digit(low)?))
+        .collect::<Option<Vec<u8>>>()
+        .filter(|tag| tag.len() == 16 && signature.len() == 32)
+    else {
+        return false;
+    };
+
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(path.trim_start_matches('/').as_bytes());
+    mac.update(b"?");
+    mac.update(transform.query().as_bytes());
+
+    mac.verify_truncated_left(&tag).is_ok()
 }
 
 #[cfg(test)]
@@ -335,5 +381,60 @@ mod tests {
         // A plain thumbnail stays well within it.
         let thumbnail = Transform::new().width(400).height(300).fit(Fit::Cover);
         assert_eq!(thumbnail.check_size((7750, 5160), 40_000_000), Ok(()));
+    }
+
+    #[test]
+    fn a_resize_is_refused_when_its_filter_tables_are_over_the_limit() {
+        // A 25,000 by 1 strip to 1 by 1: both images are tiny, but the filter reads 150,001
+        // source pixels for the one target pixel, at 10 bytes each.
+        let (working, tables) = resize_cost((25_000, 1), (25_000.0, 1.0), (1, 1));
+        assert_eq!(working, (25_000, 1));
+        assert_eq!(tables, 150_001 * 10 + 48 + (7 * 10 + 48));
+
+        let shrink = Transform::new().width(1).height(1).fit(Fit::Resize);
+        assert_eq!(
+            shrink.check_size((25_000, 1), 50_000),
+            Err(Error::TooLarge {
+                width: 25_000,
+                height: 1,
+                max_pixels: 50_000
+            })
+        );
+        assert_eq!(shrink.check_size((25_000, 1), 1_000_000), Ok(()));
+    }
+
+    #[test]
+    fn verify_takes_only_the_signature_sign_makes() {
+        let transform = Transform::new().width(100);
+        let signature = sign(b"key", "photo.png", &transform);
+
+        assert!(verify(b"key", "photo.png", &transform, &signature));
+        assert!(verify(b"key", "/photo.png", &transform, &signature));
+        for wrong in [
+            String::new(),
+            signature[..2].to_owned(),
+            signature[..30].to_owned(),
+            format!("{signature}00"),
+            signature.to_uppercase(),
+        ] {
+            assert!(!verify(b"key", "photo.png", &transform, &wrong), "{wrong:?}");
+        }
+        assert!(!verify(b"other", "photo.png", &transform, &signature));
+        assert!(!verify(b"key", "photo.png", &transform.height(5), &signature));
+    }
+
+    #[test]
+    fn cover_and_contain_are_measured_on_what_they_resize() {
+        // 100 by 10 to 10 by 100: cover resizes a 1 by 10 crop, and contain a 10 by 1 image in
+        // the padding, so neither holds more than the 1,000 pixel result.
+        for fit in [Fit::Cover, Fit::Contain] {
+            let transform = Transform::new().width(10).height(100).fit(fit);
+            assert_eq!(transform.check_size((100, 10), 2_000), Ok(()), "{fit:?}");
+            assert_eq!((transform.apply(Image::create(100, 10)).size()), (10, 100), "{fit:?}");
+        }
+
+        // The same stretch as a resize goes through a 100 by 100 image.
+        let resize = Transform::new().width(10).height(100).fit(Fit::Resize);
+        assert!(resize.check_size((100, 10), 2_000).is_err());
     }
 }

@@ -438,6 +438,78 @@ fn a_webp_whose_metadata_claims_more_than_the_file_holds_is_refused() {
     );
 }
 
+/// The 2 by 2 red lossy WebP of the `image-webp` crate's tests, in the simple format.
+const RED_VP8: [u8; 68] = [
+    0x52, 0x49, 0x46, 0x46, 0x3c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20, 0x30, 0x00, 0x00,
+    0x00, 0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x34, 0x25, 0xa0, 0x02, 0x74, 0xba,
+    0x01, 0xf8, 0x00, 0x03, 0xb0, 0x00, 0xfe, 0xf0, 0xc4, 0x0b, 0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8, 0xd7, 0xff, 0x20,
+    0x3f, 0xe4, 0x07, 0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
+];
+
+/// A WebP in the extended format: a `VP8X` chunk with `flags` and a 2 by 2 canvas, then
+/// `chunks`.
+fn extended_webp(flags: u8, chunks: &[u8]) -> Vec<u8> {
+    let mut body = b"WEBPVP8X".to_vec();
+    body.extend_from_slice(&10u32.to_le_bytes());
+    body.extend_from_slice(&[flags, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+    body.extend_from_slice(chunks);
+
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+#[test]
+fn a_webp_frame_that_isnt_its_canvas_size_is_refused() {
+    let frame = &RED_VP8[12..];
+    assert_eq!(size(&Image::read(&extended_webp(0, frame)).unwrap()), (2, 2));
+
+    // The frame's header claims 1,000 by 1,000 pixels on the 2 by 2 canvas, and the decoder
+    // would decode it before comparing.
+    let mut large = frame.to_vec();
+    large[14..18].copy_from_slice(&[0xe8, 0x03, 0xe8, 0x03]);
+    let error = Image::read(&extended_webp(0, &large)).unwrap_err();
+    assert!(
+        matches!(error, Error::Decode(ref message) if message.contains("1000 by 1000") && message.contains("canvas")),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_animated_webp_is_refused() {
+    let frame = &RED_VP8[12..];
+    let mut anmf = vec![0; 6];
+    // The frame's width and height less one, its duration and its flags.
+    anmf.extend_from_slice(&[1, 0, 0, 1, 0, 0, 100, 0, 0, 0]);
+    anmf.extend_from_slice(frame);
+
+    let mut chunks = b"ANIM".to_vec();
+    chunks.extend_from_slice(&6u32.to_le_bytes());
+    chunks.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    chunks.extend_from_slice(b"ANMF");
+    chunks.extend_from_slice(&u32::try_from(anmf.len()).unwrap().to_le_bytes());
+    chunks.extend_from_slice(&anmf);
+
+    let error = Image::read(&extended_webp(0x02, &chunks)).unwrap_err();
+    assert!(matches!(error, Error::UnsupportedFormat(_)), "{error}");
+}
+
+#[test]
+fn open_with_limit_refuses_a_file_over_the_byte_limit() {
+    let path = std::env::temp_dir().join(format!("laravel-image-{}.png", std::process::id()));
+    std::fs::write(&path, thirds(40, 20)).unwrap();
+
+    let opened = Image::open_with_limit(&path, 1024 * 1024, 1000).map(|image| size(&image));
+    let too_many_bytes = Image::open_with_limit(&path, 10, 1000).unwrap_err();
+    let too_many_pixels = Image::open_with_limit(&path, 1024 * 1024, 100).unwrap_err();
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(opened, Ok((40, 20)));
+    assert_eq!(too_many_bytes, Error::FileTooLarge { max_size: 10 });
+    assert!(matches!(too_many_pixels, Error::TooLarge { .. }), "{too_many_pixels}");
+}
+
 #[test]
 fn contrast_keeps_transparency() {
     let image = Image::create(1, 1).contrast(-100.0);

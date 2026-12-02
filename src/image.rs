@@ -1,7 +1,7 @@
 //! [`Image`], its operations, and the formats it encodes to.
 
 use std::fmt;
-use std::io::Cursor;
+use std::io::{Cursor, Read as _};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -32,6 +32,15 @@ const DECODER_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The largest ICC profile or EXIF chunk a WebP may have and still be read: 4 MiB.
 const MAX_WEBP_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The reach of the resizer's default Lanczos3 filter, in source pixels at a scale of 1.
+const LANCZOS3_SUPPORT: f64 = 3.0;
+
+/// The bytes the resizer keeps per filter coefficient: an `f64` and an `i16`.
+const COEFFICIENT_BYTES: f64 = 10.0;
+
+/// The bytes the resizer keeps per target pixel of a side besides its coefficients.
+const BOUND_BYTES: f64 = 48.0;
 
 /// A format an [`Image`] encodes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -163,6 +172,12 @@ pub enum Position {
 ///
 /// [`read`](Self::read) turns the image upright from its EXIF orientation, and keeps its colour
 /// profile. Encoding writes no EXIF, so the output carries no camera details or location.
+///
+/// Only reading checks its input. [`open`](Self::open) reads a whole file into memory,
+/// [`create`](Self::create) makes an image of any size, and the operations make results of the
+/// sizes they're given. For sizes or files from users, read with
+/// [`read_with_limit`](Self::read_with_limit) or [`open_with_limit`](Self::open_with_limit), and
+/// check sizes with [`Transform::validate`](crate::Transform::validate).
 #[derive(Clone)]
 pub struct Image {
     pixels: DynamicImage,
@@ -175,13 +190,15 @@ impl Image {
     ///
     /// The image is refused before it's decoded when its header claims more pixels than the
     /// application's `IMAGE_MAX_PIXELS`, or [`DEFAULT_MAX_PIXELS`] outside an application. A GIF
-    /// keeps its first frame. A WebP whose ICC profile or EXIF is over 4 MiB is read without
-    /// them, so it keeps neither its colour profile nor its orientation.
+    /// keeps its first frame. An animated WebP is refused. A WebP whose ICC profile or EXIF is
+    /// over 4 MiB is read without them, so it keeps neither its colour profile nor its
+    /// orientation.
     ///
     /// # Errors
     ///
     /// Fails when the bytes aren't an image in a format it reads, the image is too large, or a
-    /// WebP's ICC profile or EXIF claims more bytes than the file holds.
+    /// WebP is animated, has a frame that isn't its canvas's size, or has an ICC profile or EXIF
+    /// that claims more bytes than the file holds.
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
         Self::read_with_limit(bytes, crate::max_pixels())
     }
@@ -191,7 +208,7 @@ impl Image {
     /// # Errors
     ///
     /// Fails when the bytes aren't an image in a format it reads, the image has more than
-    /// `max_pixels` pixels, or a WebP's ICC profile or EXIF claims more bytes than the file holds.
+    /// `max_pixels` pixels, or the WebP checks of [`read`](Self::read) fail.
     pub fn read_with_limit(bytes: &[u8], max_pixels: u64) -> Result<Self, Error> {
         // Only these decoders run, whatever other `image` features the application turns on.
         let format = match image::guess_format(bytes) {
@@ -209,7 +226,7 @@ impl Image {
             }
             Err(_) => return Err(Error::UnsupportedFormat("unknown".to_owned())),
         };
-        let read_metadata = format != ImageFormat::WebP || webp_metadata_fits(bytes)?;
+        let read_metadata = format != ImageFormat::WebP || check_webp(bytes, max_pixels)?;
 
         let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
         // A backstop for decoders whose header doesn't tell the whole story: room for the largest
@@ -252,7 +269,8 @@ impl Image {
         })
     }
 
-    /// Reads an image from a file, as [`read`](Self::read) does.
+    /// Reads an image from a file, as [`read`](Self::read) does. The whole file is read into
+    /// memory first, so use [`open_with_limit`](Self::open_with_limit) for a file from a user.
     ///
     /// # Errors
     ///
@@ -263,7 +281,28 @@ impl Image {
         Self::read(&bytes)
     }
 
-    /// A new, fully transparent image.
+    /// Like [`open`](Self::open), refusing a file over `max_bytes` before it's all read, and an
+    /// image over `max_pixels`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file can't be read or is over `max_bytes`, or as
+    /// [`read_with_limit`](Self::read_with_limit) does.
+    pub fn open_with_limit(path: impl AsRef<Path>, max_bytes: u64, max_pixels: u64) -> Result<Self, Error> {
+        let file = std::fs::File::open(path).map_err(|error| Error::Decode(error.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| Error::Decode(error.to_string()))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(Error::FileTooLarge { max_size: max_bytes });
+        }
+
+        Self::read_with_limit(&bytes, max_pixels)
+    }
+
+    /// A new, fully transparent image. It has the size it's given, so check a size from a user
+    /// first.
     #[must_use]
     pub fn create(width: u32, height: u32) -> Self {
         Self {
@@ -656,17 +695,54 @@ pub(crate) fn scaled_size(source: (u32, u32), width: Option<u32>, height: Option
     (side(source_width * ratio), side(source_height * ratio))
 }
 
-/// The size of the image a resize from `source` to `target` works through between its two
-/// passes. One pass runs at the source's width and the target's height, and the other the other
-/// way round, so the larger of the two is taken.
-pub(crate) fn resize_working_size(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
-    let source_width_first = (source.0, target.1);
-    let target_width_first = (target.0, source.1);
-    if pixels(source_width_first) >= pixels(target_width_first) {
-        source_width_first
+/// The part of a `source` image that [`Image::cover`] resizes to `target`: the largest with the
+/// target's aspect ratio.
+pub(crate) fn cover_crop(source: (u32, u32), target: (u32, u32)) -> (f64, f64) {
+    let (width, height) = (f64::from(source.0), f64::from(source.1));
+    let ratio = f64::from(target.0) / f64::from(target.1);
+
+    if width / height >= ratio {
+        ((ratio * height).min(width), height)
     } else {
-        target_width_first
+        (width, (width / ratio).min(height))
     }
+}
+
+/// What a resize of the `crop` of a `source` image to `target` holds besides the two images: the
+/// size of the image between its two passes, and the bytes of its filter tables.
+///
+/// For each side, the resizer keeps a table of `window` coefficients for every target pixel, as
+/// `f64` and again as `i16`, where the window grows with how much the side shrinks. A long thin
+/// source shrunk along its length needs a large table, though neither image is large.
+pub(crate) fn resize_cost(source: (u32, u32), crop: (f64, f64), target: (u32, u32)) -> ((u32, u32), u64) {
+    // Per side: the source pixels the filter reads, and the table's bytes.
+    let side = |source: u32, crop: f64, target: u32| {
+        let radius = LANCZOS3_SUPPORT * (crop / f64::from(target)).max(1.0);
+        let span = (crop + 2.0 * radius).ceil().min(f64::from(source));
+        let window = radius.ceil() * 2.0 + 1.0;
+        let table = f64::from(target) * (window * COEFFICIENT_BYTES + BOUND_BYTES);
+
+        (whole(span), whole(table))
+    };
+    let (span_width, table_width) = side(source.0, crop.0, target.0);
+    let (span_height, table_height) = side(source.1, crop.1, target.1);
+
+    // The two passes run in either order, so the larger image between them is taken.
+    let working = [
+        (u32::try_from(span_width).unwrap_or(u32::MAX), target.1),
+        (target.0, u32::try_from(span_height).unwrap_or(u32::MAX)),
+    ]
+    .into_iter()
+    .max_by_key(|&size| pixels(size))
+    .expect("two sizes");
+
+    (working, table_width.saturating_add(table_height))
+}
+
+/// A float as a whole number, rounded up. A float cast saturates, so a huge one stays huge.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn whole(value: f64) -> u64 {
+    value.ceil() as u64
 }
 
 pub(crate) fn pixels((width, height): (u32, u32)) -> u64 {
@@ -693,33 +769,112 @@ fn is_rgb_profile(profile: &[u8]) -> bool {
     profile.get(16..20) == Some(b"RGB ")
 }
 
-/// Whether a WebP's ICC profile and EXIF are small enough to read. The decoder allocates what a
-/// chunk's header claims before it reads the chunk, so a chunk that claims more bytes than the
-/// file holds is refused here.
-fn webp_metadata_fits(bytes: &[u8]) -> Result<bool, Error> {
-    let length = bytes.len() as u64;
-    let mut fits = true;
+/// Checks a WebP's layout before the decoder sees it, and returns whether its ICC profile and
+/// EXIF are small enough to read.
+///
+/// The decoder allocates what a chunk's header claims before it reads the chunk, and decodes a
+/// frame before it compares the frame's size with the canvas. So this refuses an animation, a
+/// frame that isn't the canvas's size or is over `max_pixels`, and an ICC profile or EXIF that
+/// claims more bytes than the file holds.
+fn check_webp(bytes: &[u8], max_pixels: u64) -> Result<bool, Error> {
+    let cut_short = || Error::Decode("the WebP is cut short".to_owned());
     // Chunks start after `RIFF`, the file's size and `WEBP`.
-    let mut position: u64 = 12;
+    let (fourcc, data) = webp_chunk(bytes, 12).ok_or_else(cut_short)?;
 
-    while let Some(header) = usize::try_from(position)
-        .ok()
-        .and_then(|start| bytes.get(start..start.checked_add(8)?))
-    {
-        let size = u64::from(u32::from_le_bytes([header[4], header[5], header[6], header[7]]));
-        if matches!(&header[..4], b"ICCP" | b"EXIF") {
-            if size > length - position - 8 {
-                return Err(Error::Decode(format!(
-                    "the WebP's {} chunk claims more bytes than the file holds",
-                    String::from_utf8_lossy(&header[..4])
-                )));
+    let (canvas, frame, metadata_fits) = if fourcc == *b"VP8X" {
+        let canvas = (
+            read_u24(data, 4).ok_or_else(cut_short)? + 1,
+            read_u24(data, 7).ok_or_else(cut_short)? + 1,
+        );
+        let mut frame = None;
+        let mut metadata_fits = true;
+        let mut position = 12;
+        while let Some((fourcc, data)) = webp_chunk(bytes, position) {
+            let size = u32::from_le_bytes(bytes[position + 4..position + 8].try_into().expect("4 bytes"));
+            match &fourcc {
+                b"ANIM" | b"ANMF" => return Err(Error::UnsupportedFormat("animated WebP".to_owned())),
+                b"ICCP" | b"EXIF" => {
+                    if u64::from(size) > data.len() as u64 {
+                        return Err(Error::Decode(format!(
+                            "the WebP's {} chunk claims more bytes than the file holds",
+                            String::from_utf8_lossy(&fourcc)
+                        )));
+                    }
+                    metadata_fits &= u64::from(size) <= MAX_WEBP_METADATA_BYTES;
+                }
+                b"VP8 " | b"VP8L" if frame.is_none() => {
+                    frame = Some(webp_frame_size(fourcc, data).ok_or_else(cut_short)?);
+                }
+                _ => {}
             }
-            fits &= size <= MAX_WEBP_METADATA_BYTES;
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
+            position = position.saturating_add(8).saturating_add(size).saturating_add(size & 1);
         }
-        position += 8 + size + (size & 1);
+        let frame = frame.ok_or_else(|| Error::Decode("the WebP has no image data".to_owned()))?;
+
+        (canvas, frame, metadata_fits)
+    } else {
+        let frame = webp_frame_size(fourcc, data).ok_or_else(cut_short)?;
+
+        (frame, frame, true)
+    };
+
+    if frame != canvas {
+        return Err(Error::Decode(format!(
+            "the WebP's frame is {} by {} pixels, but its canvas is {} by {}",
+            frame.0, frame.1, canvas.0, canvas.1
+        )));
+    }
+    if pixels(canvas) > max_pixels {
+        return Err(Error::TooLarge {
+            width: canvas.0,
+            height: canvas.1,
+            max_pixels,
+        });
     }
 
-    Ok(fits)
+    Ok(metadata_fits)
+}
+
+/// The fourcc of the WebP chunk at `position`, and the bytes of the file after its header.
+fn webp_chunk(bytes: &[u8], position: usize) -> Option<([u8; 4], &[u8])> {
+    let fourcc = bytes.get(position..position.checked_add(4)?)?;
+    let data = bytes.get(position.checked_add(8)?..)?;
+
+    Some((fourcc.try_into().ok()?, data))
+}
+
+/// The width and height a `VP8 ` or `VP8L` bitstream's header claims.
+fn webp_frame_size(fourcc: [u8; 4], data: &[u8]) -> Option<(u32, u32)> {
+    match &fourcc {
+        b"VP8 " => {
+            if data.get(3..6)? != [0x9d, 0x01, 0x2a] {
+                return None;
+            }
+            let side = |at: usize| {
+                Some(u32::from(
+                    u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) & 0x3FFF,
+                ))
+            };
+
+            Some((side(6)?, side(8)?))
+        }
+        b"VP8L" => {
+            if *data.first()? != 0x2f {
+                return None;
+            }
+            let header = u32::from_le_bytes(data.get(1..5)?.try_into().ok()?);
+
+            Some(((header & 0x3FFF) + 1, ((header >> 14) & 0x3FFF) + 1))
+        }
+        _ => None,
+    }
+}
+
+fn read_u24(data: &[u8], at: usize) -> Option<u32> {
+    let bytes = data.get(at..at + 3)?;
+
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
 }
 
 fn decode_error(error: ImageError) -> Error {
