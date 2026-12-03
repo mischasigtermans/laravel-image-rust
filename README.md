@@ -5,6 +5,8 @@
 
 Laravel Image for Rust resizes, crops and encodes images in a [Laravel for Rust](https://laravel.com/rust) app, with a signed URL route that resizes images from a disk and caches the result. The codecs are pure Rust.
 
+Try it live on [mischa.sigtermans.me](https://mischa.sigtermans.me/project/laravel-image-rust).
+
 ## Installation
 
 ```sh

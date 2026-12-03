@@ -7,6 +7,7 @@ description = "Laravel Image for Rust: fast image resizing, cropping and encodin
 authors = ["Mischa Sigtermans"]
 license = "MIT"
 repository = "https://github.com/mischasigtermans/laravel-image-rust"
+homepage = "https://mischa.sigtermans.me/project/laravel-image-rust"
 documentation = "https://docs.rs/laravel-image-rust"
 readme = "README.md"
 keywords = ["image", "resize", "thumbnail", "laravel", "webp"]
