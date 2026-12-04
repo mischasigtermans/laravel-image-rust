@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0] - 2026-12-04
+
+**Changed**
+- Requires laravel-rust 0.2.
+
 ## [0.1.0] - 2026-12-02
 
 Image resizing, cropping and encoding for Laravel for Rust.
